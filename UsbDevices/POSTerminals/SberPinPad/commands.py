@@ -1,11 +1,7 @@
 """Pilot MSB commands used by Sberbank pinpads.
 
-The payload of a command message has the shape::
-
-    [code:1][length:2 little-endian][timer:3][0x00][payload:length]
-
-``timer`` is a free-running 3-byte counter (centiseconds); the pinpad echoes
-it back in its answer.  Operation payloads are TLV encoded.
+A command payload is ``[code:1][length:2 LE][timer:3][0x00][payload]``;
+``timer`` is echoed back by the pinpad.  Operation payloads are BER-TLV.
 """
 from __future__ import annotations
 
@@ -13,77 +9,100 @@ import secrets
 import time
 from dataclasses import dataclass
 
-from .frame import Message
+from .frame import (
+    DWORD_MASK,
+    HIGH_BIT,
+    MAX_DATA_LENGTH,
+    Message,
+    NUL,
+    TEXT_TERMINATOR,
+    WORD_MASK,
+)
 
+#: Frame type byte of all command messages.
 TYPE_COMMAND = 0x00
 
+#: Handshake / pinpad info request (``sb_pilot 26 1``).
 CMD_CONNECT = 0x50
+#: Financial operation request.
 CMD_OPERATION = 0x6D
+#: Abort the current operation.
 CMD_ABORT = 0x5B
-
-#: Protocol answer to a pinpad ``MasterCall`` (0xA0) / ``RunScreen`` (0xC0)
-#: request (UPOS ``Response``); the message id is echoed with the high bit set.
+#: Protocol Response to a MasterCall/RunScreen request.
 CMD_RESPONSE = 0x00
-CMD_MASTER_CALL = 0xA0
-CMD_RUN_SCREEN = 0xC0
-#: Unsolicited host notification (``CommsReadNotifyHandler::GetNotify`` in
-#: ``sb_pilot``): "socket data is available, read it".  The body itself
-#: carries no payload bytes, only the available byte count.
+#: Unsolicited notification that socket data is available.
 CMD_NOTIFY_READ = 0xA8
 
+#: BER-TLV tag of the operation amount (DWORD, kopecks).
 TAG_AMOUNT = 0x5F34
+#: BER-TLV tag of the operation code.
 TAG_OPERATION = 0x5F07
+#: BER-TLV tag of the operation flags.
 TAG_FLAGS = 0x5F3B
-#: Unique identifier of a financial operation (``sb_pilot`` ``/q=<RequestID>``).
-#: ``PilotParamsMsbWriter::Write`` in upnixmn.out stores ``PilotParams+0x8``
-#: under this tag as a 4-byte little-endian number, and ``PilotTtkReader``
-#: reads it back from the answer.  It is *not* a nonce: the terminal keeps
-#: the last 10 RequestIDs and rejects duplicates, so every financial
-#: operation must carry a fresh value.
+#: Unique financial-operation identifier (``sb_pilot`` ``/q=<RequestID>``).
+#: The pinpad keeps the last 10 identifiers and rejects duplicates, so a
+#: fresh value is required for every operation.
 TAG_REQUEST_ID = 0x5F0A
-#: Backwards-compatible alias (the tag was misnamed ``TAG_NONCE`` before).
-TAG_NONCE = TAG_REQUEST_ID
 
+#: Operation code of a payment.
 OP_PAYMENT = 0x01
+#: Operation code of "wait for a card".
 OP_WAIT_CARD = 0x1D
 
+#: Default operation flags.
 DEFAULT_FLAGS = bytes.fromhex('00 04 00 00')
 
-#: ``0x00000000`` means "generate automatically" and ``0xFFFFFFFF`` is
-#: reserved in the sb_pilot documentation; neither may be sent explicitly.
+#: Value meaning automatic RequestID generation.
 REQUEST_ID_AUTO = 0x00000000
+#: Reserved RequestID that cannot be sent explicitly.
 REQUEST_ID_RESERVED = 0xFFFFFFFF
+#: Smallest usable RequestID.
 REQUEST_ID_MIN = 0x00000001
+#: Largest usable RequestID.
 REQUEST_ID_MAX = 0xFFFFFFFE
+
+#: Length of the command header field holding the payload size.
+LENGTH_FIELD_SIZE = 2
+#: Length of the timer field in the command header.
+TIMER_SIZE = 3
+#: Zero byte after the timer in the command header.
+HEADER_TERMINATOR = NUL
+#: Payload of the connect command.
+CONNECT_PAYLOAD = bytes.fromhex('00 00 00 00 00 01 00 00')
+#: Zero timer used by the abort command.
+ZERO_TIMER = b'\x00\x00\x00'
+#: Mask applied to a message id before echoing it in a Response.
+MSG_ID_MASK = DWORD_MASK
+#: High bit marking an echoed message id as a Response.
+RESPONSE_FLAG = HIGH_BIT
+#: "Read" instruction byte in the body of a notification.
+NOTIFY_READ_INSTR = 0x02
+#: Sub-length of a notification body (the announced byte count).
+NOTIFY_BODY_SUBLEN = 2
+#: Announced byte count reported when the real count is negative.
+NOTIFY_COUNT_INVALID = 0xFFFF
 
 _HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
 
+#: Prefix preceding the operation TLVs.
 OPERATION_PREFIX = bytes.fromhex('fa fa ff ff')
 
 
 def current_timer() -> bytes:
-    """Return the 3-byte timer value for the current moment."""
-    return (int(time.monotonic() * 100) & 0xFFFFFF).to_bytes(3, 'little')
+    """Return the timer value for the current moment."""
+    return (int(time.monotonic() * 100) & WORD_MASK).to_bytes(TIMER_SIZE, 'little')
 
 
 def generate_request_id() -> int:
-    """Return a fresh random RequestID in ``1 .. 0xFFFFFFFE``.
-
-    ``sb_pilot`` generates the value from the current time when ``/q`` is
-    not given (``PilotParams::GenerateRequestID``); a random value avoids
-    collisions with identifiers issued by other software afterwards.
-    """
+    """Return a fresh random RequestID in ``1 .. 0xFFFFFFFE``."""
     return secrets.randbelow(REQUEST_ID_MAX) + 1
 
 
 def parse_request_id(value: int | str | bytes | bytearray) -> int:
     """Normalise a RequestID given as int, hex string or 4 raw bytes.
 
-    Strings are hexadecimal (``"6717EDC4"``, ``"00000001"``, optionally
-    with a ``0x`` prefix) -- this is the format ``sb_pilot`` expects for
-    ``/q=`` (``StringToRequestId``) and returns in row 20 of the ``e``
-    file.  Bytes are read little-endian, as on the wire.  ``0``,
-    ``0xFFFFFFFF`` and anything outside the 32-bit range are rejected.
+    Bytes are read little-endian, as on the wire.  ``0``, ``0xFFFFFFFF`` and
+    anything outside the 32-bit range are rejected.
     """
     if isinstance(value, bool):
         raise ValueError(f'invalid RequestID: {value!r}')
@@ -111,13 +130,8 @@ def parse_request_id(value: int | str | bytes | bytearray) -> int:
     return number
 
 
-def validate_request_id(value: int | str | bytes | bytearray) -> int:
-    """Validate an explicitly supplied RequestID; see :func:`parse_request_id`."""
-    return parse_request_id(value)
-
-
 def format_request_id(value: int | str | bytes | bytearray) -> str:
-    """Return the RequestID as the 8-digit hex string used by ``sb_pilot``."""
+    """Return the RequestID as an 8-digit uppercase hex string."""
     return f'{parse_request_id(value):08X}'
 
 
@@ -129,36 +143,31 @@ def _request_id_bytes(value: int | str | bytes | bytearray | None) -> bytes:
 
 def tlv(tag: int, value: bytes) -> bytes:
     """Encode a BER-TLV tag/value pair (tags above 0xFF are two bytes)."""
-    encoded_tag = bytes([tag]) if 0 <= tag <= 0xFF else tag.to_bytes(2, 'big')
+    encoded_tag = bytes([tag]) if NUL <= tag <= MAX_DATA_LENGTH else tag.to_bytes(2, 'big')
     return encoded_tag + bytes([len(value)]) + value
 
 
 def _command(code: int, payload: bytes, timer: bytes) -> Message:
-    body = bytes([code]) + len(payload).to_bytes(2, 'little') + timer + b'\x00' + payload
+    body = (bytes([code]) + len(payload).to_bytes(LENGTH_FIELD_SIZE, 'little')
+            + timer + bytes([HEADER_TERMINATOR]) + payload)
     return Message(TYPE_COMMAND, body)
 
 
 def connect(timer: bytes | None = None) -> Message:
     """Handshake / pinpad info request (``sb_pilot 26 1``)."""
-    payload = bytes.fromhex('00 00 00 00 00 01 00 00')
-    return _command(CMD_CONNECT, payload, timer if timer is not None else current_timer())
+    return _command(CMD_CONNECT, CONNECT_PAYLOAD,
+                    timer if timer is not None else current_timer())
 
 
 def payment(amount: int, timer: bytes | None = None,
-            request_id: int | str | bytes | bytearray | None = None,
-            *, nonce: bytes | bytearray | None = None) -> Message:
+            request_id: int | str | bytes | bytearray | None = None) -> Message:
     """Payment for ``amount`` kopecks (``sb_pilot 1 <amount> /q=<RequestID>``).
 
     ``request_id`` is sent as tag ``5F0A``; a fresh one is generated when
-    it is omitted.  ``nonce`` is the old name for the same 4 raw bytes and
-    is kept for backwards compatibility.
+    it is omitted.
     """
     if amount <= 0:
         raise ValueError('amount must be positive')
-    if nonce is not None:
-        if request_id is not None:
-            raise ValueError('pass only one of request_id and nonce')
-        request_id = nonce
     payload = OPERATION_PREFIX
     payload += tlv(TAG_AMOUNT, amount.to_bytes(4, 'little'))
     payload += tlv(TAG_OPERATION, bytes([OP_PAYMENT]))
@@ -184,47 +193,40 @@ def wait_card(amount: int = 0, timer: bytes | None = None,
 
 
 def abort(timeout_ms: int = 2000) -> Message:
-    """Abort the current operation (sent while ``POLLING.OFF`` exists)."""
-    return _command(CMD_ABORT, timeout_ms.to_bytes(4, 'little'), b'\x00\x00\x00')
+    """Abort the current operation."""
+    return _command(CMD_ABORT, timeout_ms.to_bytes(4, 'little'), ZERO_TIMER)
 
 
 def response_message(message_id: int, body: bytes = b'',
                      type_byte: int = CMD_RESPONSE) -> Message:
-    """Build a protocol ``Response`` to a ``MasterCall``/``RunScreen`` frame.
+    """Build a ``Response`` to a MasterCall/RunScreen frame.
 
-    The payload is ``[type][length:2 LE][message_id|0x80000000:4 LE][body]``
-    -- exactly what ``tspReturnResultToControllerEx`` sends in ``sb_pilot``
-    (it overwrites the answer's first dword with the request's message id
-    ORed with ``0x80000000``) and what the UPOS Java sample builds in
-    ``createResultMessage``/``createResultMessageRunScreen``.
+    The message id is echoed with the high bit set; a different ``type_byte``
+    is used to report an error to the pinpad.
     """
-    if not 0 <= type_byte <= 0xFF:
+    if not NUL <= type_byte <= MAX_DATA_LENGTH:
         raise ValueError(f'type_byte out of range: {type_byte}')
-    echoed = (message_id & 0xFFFFFFFF) | 0x80000000
+    echoed = (message_id & MSG_ID_MASK) | RESPONSE_FLAG
     payload = bytes(body)
-    data = (bytes([type_byte]) + len(payload).to_bytes(2, 'little')
+    data = (bytes([type_byte]) + len(payload).to_bytes(LENGTH_FIELD_SIZE, 'little')
             + echoed.to_bytes(4, 'little') + payload)
     return Message(TYPE_COMMAND, data)
-
-
-#: Alias with the name used by the protocol layers for these answers.
-mastercall_response = response_message
 
 
 def read_notify_message(device: int, count: int) -> Message:
     """Build the unsolicited ``0xA8`` "data available" notification.
 
-    Mirrors ``CommsReadNotifyHandler::GetNotify``: type ``0xA8``, message
-    id ``0`` (the zeroed ``LongMessage`` in ``SendNotifications``), body
-    ``[Read][device][0][02 00][count:2 LE]``.  A negative count is reported
-    as ``0xFFFF`` there; counts above the 16-bit field are clamped.
+    ``count`` is the number of buffered bytes; negative values are reported
+    as ``0xFFFF`` and larger ones are clamped.
     """
-    if not 0 <= device <= 0xFF:
+    if not NUL <= device <= MAX_DATA_LENGTH:
         raise ValueError(f'device out of range: {device}')
-    announced = 0xFFFF if count < 0 else min(count, 0xFFFF)
-    body = (bytes([0x02, device, 0x00]) + (2).to_bytes(2, 'little')
-            + announced.to_bytes(2, 'little'))
-    data = (bytes([CMD_NOTIFY_READ]) + len(body).to_bytes(2, 'little')
+    announced = (NOTIFY_COUNT_INVALID if count < 0
+                 else min(count, NOTIFY_COUNT_INVALID))
+    body = (bytes([NOTIFY_READ_INSTR, device, NUL])
+            + NOTIFY_BODY_SUBLEN.to_bytes(LENGTH_FIELD_SIZE, 'little')
+            + announced.to_bytes(LENGTH_FIELD_SIZE, 'little'))
+    data = (bytes([CMD_NOTIFY_READ]) + len(body).to_bytes(LENGTH_FIELD_SIZE, 'little')
             + (0).to_bytes(4, 'little') + body)
     return Message(TYPE_COMMAND, data)
 
@@ -243,7 +245,7 @@ def parse_info(message: Message) -> PinpadInfo:
     data = message.data
     if message.type != TYPE_COMMAND or len(data) < 8:
         raise ValueError(f'not a pinpad info message: {message}')
-    text = data[7:].split(b'\x00', 1)[0].decode('ascii', 'replace')
+    text = data[7:].split(TEXT_TERMINATOR, 1)[0].decode('ascii', 'replace')
     return PinpadInfo(text=text, timer=data[3:6], data=data)
 
 

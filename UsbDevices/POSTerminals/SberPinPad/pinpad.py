@@ -31,18 +31,13 @@ from .transport import (
     find_pinpad_ports,
 )
 
+#: Interval between abort frames during cancellation.
 ABORT_INTERVAL = 0.65
-
-#: How long to keep sending abort() after the user asks for cancellation.
-#: The pinpad normally answers with code 2000 within a few hundred ms; do
-#: not wait for the whole operation timeout if it stays silent.
+#: Bounded wait for the pinpad to acknowledge a user-requested cancellation.
 CANCEL_GRACE = 5.0
-
-#: How many abort frames to send when the operation timeout expires, and
-#: how long to wait for the pinpad's final answer after each one.  Without
-#: this the host closes the port while the pinpad is still in the middle of
-#: a MasterCall exchange and the screen stays on "подождите".
+#: Number of abort frames sent when the operation timeout expires.
 GRACE_ABORT_COUNT = 3
+#: Wait for the final pinpad answer after each timeout abort.
 GRACE_WAIT = 0.5
 
 
@@ -50,11 +45,9 @@ GRACE_WAIT = 0.5
 class PaymentResult:
     """Outcome of an operation.
 
-    ``code`` is the pinpad result code (``-1`` if no answer was parsed),
-    ``text`` a human readable message, ``messages`` the raw answers and
-    ``request_id`` the unique identifier sent with the operation (tag
-    ``5F0A``) -- kept even on timeout/cancel so the operation can be
-    looked up on the pinpad by RequestID afterwards.
+    ``request_id`` is the identifier sent with the operation (tag ``5F0A``);
+    it is kept even on timeout/cancel so the operation can be looked up on
+    the pinpad afterwards.
     """
 
     status: PaymentStatus
@@ -66,33 +59,25 @@ class PaymentResult:
 
     @property
     def request_id_hex(self) -> str | None:
-        """RequestID as the 8-digit hex string used by ``sb_pilot``."""
+        """RequestID as an 8-digit hex string."""
         return None if self.request_id is None else f'{self.request_id:08X}'
 
 
 class SberPinPad:
     """Client for Sberbank pinpads speaking the Pilot MSB protocol.
 
-    ``SberPinPad()`` discovers the device by USB id (``1234:0101`` or
-    ``2fb8:110c``) and probes the matching ports with a safe handshake.
-    ``SberPinPad(port='/dev/ttyACM1')``
-    skips discovery.  Amounts are in kopecks.  ``trace`` is an optional
-    ``(direction, raw_frame)`` callback for every frame on the wire.
+    ``SberPinPad()`` finds the device by USB id and probes the matching
+    ports with a handshake; ``SberPinPad(port='/dev/ttyACM1')`` skips
+    discovery.  Amounts are in kopecks.  ``trace`` receives
+    ``(direction, raw_frame)`` for every frame, including the LAN proxy.
 
-    While an operation runs, pinpad ``MasterCall`` requests (0xA0) are
-    answered automatically: LAN requests open a TCP connection from this
-    host to the address the pinpad asks for and relay raw bytes through it
-    (the pinpad has no network of its own over USB), ``RunScreen`` (0xC0)
-    is answered with ``Continue``.  Pass ``mastercall_handler`` to customise
-    (e.g. a fake socket factory in tests) or ``lan_proxy=False`` to disable
-    answering entirely (the operation then stalls on the first MasterCall,
-    as it did before this support existed).
+    While an operation runs, pinpad ``MasterCall`` (0xA0) and ``RunScreen``
+    (0xC0) requests are answered automatically; LAN requests open a TCP
+    connection to the address supplied by the pinpad.
     """
 
     def __init__(self, port: str | None = None, baudrate: int = 115200,
-                 timeout: float = 10.0, trace: TraceFunc | None = None,
-                 mastercall_handler: MasterCallHandler | None = None,
-                 lan_proxy: bool = True):
+                 timeout: float = 10.0, trace: TraceFunc | None = None):
         self.timeout = timeout
         self.cancel_grace = CANCEL_GRACE
         self._transport: MsbTransport | None = None
@@ -100,17 +85,7 @@ class SberPinPad:
         self._cancel = threading.Event()
         self._lock = threading.Lock()
         self._active = False
-        if mastercall_handler is not None:
-            self._mastercall: MasterCallHandler | None = mastercall_handler
-        else:
-            self._mastercall = (MasterCallHandler(socket_trace=trace)
-                                if lan_proxy else None)
-        if (trace is not None and self._mastercall is not None
-                and getattr(self._mastercall, 'socket_trace', None) is None):
-            try:
-                self._mastercall.socket_trace = trace
-            except Exception:
-                pass
+        self._mastercall = MasterCallHandler(socket_trace=trace)
 
         if port is not None:
             self._transport = MsbTransport(port, baudrate, timeout, trace)
@@ -118,7 +93,7 @@ class SberPinPad:
 
         ports = find_pinpad_ports()
         if not ports:
-            raise PinpadNotFoundError('Sberbank pinpad (1234:0101/2fb8:110c) is not connected')
+            raise PinpadNotFoundError('Sberbank pinpad is not connected')
         errors = []
         for candidate in ports:
             transport = None
@@ -165,12 +140,11 @@ class SberPinPad:
 
     def pay(self, amount: int, timeout: float = 120.0,
             request_id: int | str | bytes | bytearray | None = None) -> PaymentResult:
-        """Start a payment for ``amount`` kopecks and follow the operation.
+        """Start a payment for ``amount`` kopecks.
 
-        ``request_id`` (``sb_pilot`` ``/q=``) uniquely identifies the
-        operation on the pinpad; a fresh one is generated when omitted.
-        The caller should persist ``result.request_id`` to be able to
-        query the operation status after a failure.
+        ``request_id`` (tag ``5F0A``) identifies the operation on the pinpad;
+        a fresh one is generated when omitted.  Persist
+        ``result.request_id`` to query the operation after a failure.
         """
         rid = generate_request_id() if request_id is None else parse_request_id(request_id)
         return self._run_operation(payment(amount, request_id=rid), timeout,
@@ -206,13 +180,8 @@ class SberPinPad:
                         transport.send(abort())
                         last_abort = now
                         aborted = True
-                    # Give the pinpad a short, bounded time to acknowledge
-                    # the abort instead of waiting for the full timeout.
                     if now - cancel_started >= self.cancel_grace:
                         break
-                # Unsolicited 0xA8 notifications for asynchronous LAN reads
-                # (CommsReadNotifyHandler in sb_pilot): the pinpad then
-                # issues a Read to fetch the announced bytes.
                 for notify in self._pending_notifications():
                     try:
                         transport.send(notify)
@@ -228,22 +197,12 @@ class SberPinPad:
                 except ValueError:
                     continue
                 if response.kind == 'notification':
-                    # MasterCall/RunScreen request: the pinpad waits for a
-                    # protocol Response before it will continue the
-                    # operation (tspRunPilotCommandMsb loop in sb_pilot).
                     self._answer_notification(transport, response)
                     continue
                 if not response.complete:
-                    # Intermediate TLV message without a result code.
                     continue
-                # The first answer with a result code is the result of the
-                # operation: sb_pilot finishes as soon as RecvPinpadMMCommand
-                # returns a code (0 means success).
                 return self._result_from_response(
                     response, raw, messages, request_id)
-            # The deadline expired (or the user asked for cancellation).
-            # If we already sent abort() for a cancellation, do not spend
-            # extra time on the timeout grace path.
             grace = None
             if not cancel_started:
                 grace = self._graceful_finish(transport)
@@ -274,14 +233,10 @@ class SberPinPad:
                               messages: list[Message],
                               request_id: int | None) -> PaymentResult:
         status = classify_code(response.code)
-        # Tagged answers are binary TLV: screen_text() on them only produces
-        # garbage.  Their text comes from describe_code() (e.g. 4521) or
-        # stays empty; the numeric code is printed separately by callers.
+        # Tagged answers are binary TLV; screen_text() would produce garbage.
         text = response.message
         if not text and response.kind != 'tagged':
             text = screen_text(raw.data)
-        # The RequestID echoed in a tagged answer is authoritative; fall
-        # back to the one sent with the operation.
         rid = response.request_id if response.request_id is not None else request_id
         return PaymentResult(status=status, code=response.code, text=text,
                              messages=messages, response=response,
@@ -307,12 +262,9 @@ class SberPinPad:
         return None
 
     def _pending_notifications(self) -> list[Message]:
-        handler = getattr(self, '_mastercall', None)
+        handler = self._mastercall
         if handler is None:
-            if not hasattr(self, '_mastercall'):
-                handler = self._mastercall = MasterCallHandler()
-            else:
-                return []
+            return []
         poll = getattr(handler, 'poll_notifications', None)
         if poll is None:
             return []
@@ -322,13 +274,9 @@ class SberPinPad:
             return []
 
     def _answer_notification(self, transport, response: MsbResponse) -> None:
-        handler = getattr(self, '_mastercall', None)
+        handler = self._mastercall
         if handler is None:
-            if not hasattr(self, '_mastercall'):
-                # Instance built without __init__ (tests): default handler.
-                handler = self._mastercall = MasterCallHandler()
-            else:
-                return
+            return
         try:
             reply = handler.handle(response)
         except Exception:
@@ -341,18 +289,11 @@ class SberPinPad:
             pass
 
     def request_cancel(self) -> None:
-        """Set the cancellation flag without performing any I/O.
-
-        Safe to call from a signal handler or a background thread: the
-        operation loop picks the flag up and sends ``abort()`` itself.
-        """
+        """Set the cancellation flag without I/O (safe from any thread)."""
         self._cancel.set()
 
     def cancel(self) -> None:
-        """Request cancellation of a running operation.
-
-        If no operation is running, the abort command is sent immediately.
-        """
+        """Request cancellation; send abort immediately if idle."""
         self.request_cancel()
         with self._lock:
             active = self._active
@@ -368,9 +309,8 @@ class SberPinPad:
         return self._transport
 
     def close(self) -> None:
-        handler = getattr(self, '_mastercall', None)
-        if handler is not None:
-            handler.close()
+        if self._mastercall is not None:
+            self._mastercall.close()
         if self._transport is not None:
             self._transport.close()
             self._transport = None

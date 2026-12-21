@@ -5,7 +5,6 @@ from .commands import (
     format_request_id,
     generate_request_id,
     parse_request_id,
-    validate_request_id,
 )
 from .frame import (
     FrameCrcError,
@@ -43,7 +42,6 @@ __all__ = [
     'format_request_id',
     'generate_request_id',
     'parse_request_id',
-    'validate_request_id',
     'FrameCrcError',
     'FrameError',
     'FrameFormatError',

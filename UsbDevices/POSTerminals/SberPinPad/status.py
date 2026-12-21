@@ -1,27 +1,8 @@
 """Result codes of Sberbank pinpads and their meaning.
 
-The numeric code is the value that ``PilotResult::Read`` stores in
-``PilotResult+4`` and that ``sb_pilot`` writes as the first line of the
-``e`` result file (``<code>,<text>``).  The pinpad answer carries it either
-as a two byte little-endian number or as a two character string that
-``PilotTtkReader::ParseResponseCode`` maps into the same code space:
-
-===========  ============================================
-response     code
-===========  ============================================
-``00``       0
-two digits   4400 + value (host/ISO response code)
-``UN``       0x104c (4172)
-``FD``       0x17 (23)
-``CE``       0x26 (38)
-``1F``       0x16 (22)
-``B4``       0x08 (8)
-other hex    0x1130 + value
-other        8
-===========  ============================================
-
-Texts are taken from ``OPT0.R`` of the Sberbank software distribution
-and from ``errors.h`` of the KKM SDK.
+A code is carried either as a two byte little-endian number or as a two
+character string: ``00`` -> 0, two digits -> 4400 + value, ``UN/FD/CE/1F/B4``
+-> 0x104c/0x17/0x26/0x16/0x08, other hex -> 0x1130 + value, else 8.
 """
 from __future__ import annotations
 
@@ -123,8 +104,7 @@ CODE_MESSAGES: dict[int, str] = {
     4497: 'Повторите операцию позже',
     4498: 'МАС-код неверен',
     4499: 'Ошибка формата',
-    # ERR_NO_LINK_AUTO_CANC_OK in errors.h: the link dropped mid-operation
-    # and the pinpad auto-cancelled it; retrying is the documented hint.
+    # Link dropped mid-operation and the pinpad auto-cancelled it.
     4521: 'Операция не прошла',
     5015: 'Операция отменена клиентом',
     5103: 'Карта в стоп-листе',
@@ -136,30 +116,51 @@ CODE_MESSAGES: dict[int, str] = {
 _DIGITS = frozenset('0123456789')
 _HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
 
+#: Length of the two-character response code.
+CODE_TEXT_LENGTH = 2
+#: Response code of an approved operation.
+CODE_APPROVED = 0
+#: Base of numeric host/ISO response codes.
+CODE_HOST_BASE = 4400
+#: Code mapped from the "UN" response code.
+CODE_UN = 0x104C
+#: Code mapped from the "FD" response code.
+CODE_FD = 0x17
+#: Code mapped from the "CE" response code.
+CODE_CE = 0x26
+#: Code mapped from the "1F" response code.
+CODE_1F = 0x16
+#: Code mapped from the "B4" response code.
+CODE_B4 = 0x08
+#: Base of codes mapped from other two-character hex codes.
+CODE_HEX_BASE = 0x1130
+#: Fallback code for an unrecognised response code.
+CODE_DEFAULT = 0x08
+
 
 def parse_response_code(value: bytes) -> int:
     """Map a two character pinpad response code (``ParseResponseCode``)."""
-    text = value[:2].decode('latin-1')
+    text = value[:CODE_TEXT_LENGTH].decode('latin-1')
     if text == '00':
-        return 0
-    if len(text) == 2 and set(text) <= _DIGITS:
-        return 4400 + int(text)
+        return CODE_APPROVED
+    if len(text) == CODE_TEXT_LENGTH and set(text) <= _DIGITS:
+        return CODE_HOST_BASE + int(text)
     if text == 'UN':
-        return 0x104C
+        return CODE_UN
     if text == 'FD':
-        return 0x17
+        return CODE_FD
     if text == 'CE':
-        return 0x26
+        return CODE_CE
     if text == '1F':
-        return 0x16
+        return CODE_1F
     if text == 'B4':
-        return 0x08
-    if len(text) == 2 and set(text) <= _HEX_DIGITS:
-        return 0x1130 + int(text, 16)
-    return 0x08
+        return CODE_B4
+    if len(text) == CODE_TEXT_LENGTH and set(text) <= _HEX_DIGITS:
+        return CODE_HEX_BASE + int(text, 16)
+    return CODE_DEFAULT
 
 
-_APPROVED = frozenset({0})
+_APPROVED = frozenset({CODE_APPROVED})
 _CANCELLED = frozenset({2000, 4316, 4334, 5015})
 _TIMEOUT = frozenset({2002, 2004})
 _NO_LINK = frozenset({99, 4100})

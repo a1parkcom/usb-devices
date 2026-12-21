@@ -1,4 +1,4 @@
-"""Command line smoke test: ``python -m UsbDevices.POSTerminals.SberPinPad``."""
+"""Command line interface for ``python -m UsbDevices.POSTerminals.SberPinPad``."""
 from __future__ import annotations
 
 import argparse
@@ -9,13 +9,7 @@ import threading
 import time
 
 from .commands import parse_request_id
-from .mastercall import MasterCallHandler
 from .pinpad import SberPinPad
-
-
-def _trace_printer(direction: str, raw: bytes) -> None:
-    """Print a frame as hex to stderr (``--trace``)."""
-    print(f'{direction} {raw.hex(" ")}', file=sys.stderr, flush=True)
 
 
 def make_trace_printer():
@@ -32,11 +26,10 @@ def make_trace_printer():
 
 def cancel_on_key(pinpad: SberPinPad, stop: threading.Event,
                   key: str = 'q') -> None:
-    """Watch stdin and request cancellation when ``key`` is pressed.
+    """Request cancellation when ``key`` is pressed in a terminal.
 
-    Terminal input is put into cbreak mode (Linux/Pi) so a single keypress
-    is enough -- no Enter required.  ``select`` with a short timeout makes
-    the thread stoppable after the operation finishes.
+    Uses cbreak mode so one keypress is enough; ``select`` keeps the thread
+    stoppable after the operation finishes.
     """
     fd = None
     old_settings = None
@@ -59,7 +52,7 @@ def cancel_on_key(pinpad: SberPinPad, stop: threading.Event,
             if not ready:
                 continue
             char = sys.stdin.read(1)
-            if not char:  # EOF
+            if not char:
                 return
             if char.lower() == key.lower():
                 pinpad.request_cancel()
@@ -79,34 +72,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Sberbank Pilot pinpad (MSB protocol)')
     parser.add_argument('-p', '--port', help='serial port, e.g. /dev/ttyACM1')
     parser.add_argument('--timeout', type=float, default=120.0,
-                        help='operation timeout in seconds (default: 120; '
-                             'use at least 60 for a real payment)')
+                        help='operation timeout in seconds (default: 120)')
     parser.add_argument('--trace', action='store_true',
                         help='print every sent/received frame as hex to stderr')
-    parser.add_argument('--no-lan-proxy', action='store_true',
-                        help='do not answer pinpad MasterCall LAN requests '
-                             '(no TCP connection to the bank host); the '
-                             'operation will stall on the first MasterCall')
-    parser.add_argument('--master-open-variant', choices=('sb_pilot', 'java'),
-                        default='sb_pilot',
-                        help='body format of the MasterCall Open answer '
-                             '(default: sb_pilot)')
-    parser.add_argument('--master-open-status', type=lambda v: int(v, 0),
-                        default=3, metavar='N',
-                        help='status byte of the MasterCall Open answer '
-                             '(default: 3 = connected)')
-    parser.add_argument('--master-open-hs', type=lambda v: int(v, 0),
-                        default=0, metavar='N',
-                        help='high-speed flag of the MasterCall Open answer '
-                             '(default: 0 = not high-speed)')
     subparsers = parser.add_subparsers(dest='command', required=True)
     subparsers.add_parser('check', help='handshake and print pinpad info')
     pay_parser = subparsers.add_parser(
         'pay', help='payment (press q or Ctrl-C to cancel)')
     pay_parser.add_argument('amount', type=int, help='amount in kopecks')
     pay_parser.add_argument('--request-id', metavar='HEX',
-                            help='unique operation identifier (8 hex digits, '
-                                 'sb_pilot /q=); a fresh one is generated when omitted')
+                            help='unique operation identifier (8 hex digits); '
+                                 'a fresh one is generated when omitted')
     wait_parser = subparsers.add_parser(
         'wait', help='wait for a card (press q or Ctrl-C to cancel)')
     wait_parser.add_argument('amount', type=int, nargs='?', default=0)
@@ -127,16 +103,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f'invalid --request-id: {exc}')
 
     trace_printer = make_trace_printer() if args.trace else None
-    handler = None
-    if not args.no_lan_proxy:
-        handler = MasterCallHandler(open_variant=args.master_open_variant,
-                                    open_status=args.master_open_status,
-                                    hs_flag=args.master_open_hs,
-                                    socket_trace=trace_printer)
-    pinpad = SberPinPad(port=args.port,
-                        trace=trace_printer,
-                        mastercall_handler=handler,
-                        lan_proxy=not args.no_lan_proxy)
+    pinpad = SberPinPad(port=args.port, trace=trace_printer)
 
     sigint_count = 0
 

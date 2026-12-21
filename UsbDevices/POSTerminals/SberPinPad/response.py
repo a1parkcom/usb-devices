@@ -1,64 +1,84 @@
 """Parsing of Pilot MSB answers.
 
-Reconstructed from the Sberbank ``upnixmn.out`` binary:
-
-* an answer frame has the payload ``[type][length:2 LE][timer:3][0x80][content]``
-  (``length`` is the size of ``content``);
-* ``RecvPinpadMMCommand`` decides whether the answer is a short status or a
-  full message;
-* asynchronous requests (first payload byte ``0xA0`` ``MasterCall`` /
-  ``0xC0`` ``RunScreen``) are intercepted by the ``tspRunPilotCommandMsb``
-  loop before that and are not operation results: the host must answer them
-  with a protocol ``Response`` frame (see ``commands.response_message``)
-  and keep waiting.  ``0xA0`` asks the host to drive a device on behalf of
-  the pinpad -- in practice opening a TCP connection to the bank host and
-  relaying bytes (``MsbPilotEnv::MasterCallComms``);
-* ``PilotMsbReader::Read`` parses full messages: a fixed format when the
-  content does not start with ``FF FE``, BER-TLV otherwise;
-* ``PilotTtkReader::Read`` parses the TLV variant and
-  ``PilotTtkReader::ParseResponseCode`` maps the two character response code
-  (tag ``0x9B``) to the numeric code space of :mod:`.status`.
-
-All multi byte numbers of the protocol are little-endian (``MSB_WORD`` and
-``MSB_DWORD`` read the first byte as the least significant one).
+An answer frame carries ``[type][length:2 LE][timer:3][0x80][content]``.
+Short answers hold the status directly; longer ones use either a fixed
+format or BER-TLV.  ``MasterCall`` (0xA0) and ``RunScreen`` (0xC0) are
+asynchronous requests, not operation results: the host answers them and
+keeps waiting.  All multi-byte numbers are little-endian.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .frame import Message
+from .commands import TAG_REQUEST_ID
+from .frame import Message, TLV_PREFIX, TEXT_TERMINATOR, WORD_MASK
 from .status import describe_code, parse_response_code
 
 #: The pinpad is not connected / did not answer properly.
-ERR_WRONG_REPLY = 0x1008  # 4104
-
-#: Minimum length of a fixed format answer (``PilotMsbReader::Read``).
+ERR_WRONG_REPLY = 0x1008
+#: Minimum length of a fixed-format answer.
 FIXED_MIN_LENGTH = 0x54
+#: The host must drive a device for the pinpad and answer with a Response.
+MASTER_CALL = 0xA0
+#: The host shows a screen form and answers ``Continue``.
+RUN_SCREEN = 0xC0
+#: Asynchronous request types that must be answered by the host.
+NOTIFICATION_TYPES = frozenset({MASTER_CALL, RUN_SCREEN})
 
-#: ``MasterCall`` request from the pinpad (``cmp al,0xa0`` in
-#: ``tspRunPilotCommandMsb``): the host must drive the requested device
-#: (usually a TCP connection to the bank host) and answer with a
-#: ``Response`` frame; it is not an operation result code.
-NOTIFICATION_SCREEN = 0xA0
-MASTER_CALL = NOTIFICATION_SCREEN
-#: ``RunScreen`` request from the pinpad (``cmp al,0xc0``): the host shows
-#: the screen form and answers ``Continue``; the operation continues
-#: afterwards.
-NOTIFICATION_SCREEN_FORM = 0xC0
-RUN_SCREEN = NOTIFICATION_SCREEN_FORM
-NOTIFICATION_TYPES = frozenset({NOTIFICATION_SCREEN, NOTIFICATION_SCREEN_FORM})
+#: Flag byte at offset 6 of an answer frame header.
+ANSWER_HEADER_FLAG = 0x80
+#: Type byte of a short answer carrying a status code.
+SHORT_ANSWER_TYPE = 0x0E
+#: BER-TLV tag holding the application label with the result code.
+TAG_APP_LABEL = 0xA5
+#: BER-TLV tag holding the two-character response code.
+TAG_RESPONSE_CODE = 0x9B
+#: Size of the two-byte result code at the start of a fixed answer.
+RESPONSE_CODE_SIZE = 2
+#: Size of a RequestID value (DWORD, little-endian).
+REQUEST_ID_SIZE = 4
+#: Mask applied to a numeric application label.
+CODE_MASK = WORD_MASK
+#: Terminator of a text field decoded to a string.
+TEXT_TERMINATOR_CHAR = '\x00'
+#: High-tag-number indicator in a BER-TLV tag.
+TAG_HIGH_NUMBER = 0x1F
+#: Continuation bit of a multi-byte BER-TLV tag.
+TAG_CONTINUATION = 0x80
+#: Long-form length indicator in BER-TLV.
+LENGTH_LONG = 0x80
+#: Mask of the long-form length byte.
+LENGTH_MASK = 0x7F
+
+#: Text fields of a fixed answer: ``(name, offset, size)``.
+FIXED_TEXT_FIELDS = (
+    ('f_06', 2, 7), ('f_0d', 9, 13), ('f_1a', 0x16, 5),
+    ('f_1f', 0x2F, 6), ('f_2d', 0x5E, 9), ('f_40', 0x77, 13),
+)
+#: Fields holding embedded TLV data: ``(name, offset)``.
+FIXED_TLV_FIELDS = (('f_89', 0x1B), ('f_5f05', 0x35), ('f_8f', 0x67))
+#: Numeric fields of a fixed answer: ``(name, offset, size)``.
+FIXED_NUMBER_FIELDS = (
+    ('f_38', 0x55, 4), ('f_3c', 0x59, 4), ('f_50', 0xC1, 4),
+    ('f_54', 0xC5, 4), ('f_58', 0xC9, 2), ('f_5c', 0xCB, 4),
+    ('f_60', 0xCF, 4),
+)
+#: Single-byte fields of a fixed answer: ``(name, offset)``.
+FIXED_BYTE_FIELDS = (('f_2c', 0x5D), ('f_4d', 0xBB), ('f_4e', 0xC0))
+#: TLV tags embedded at fixed offsets: ``(tag, offset, size)``.
+FIXED_EMBEDDED_TLVS = (
+    (0x5F36, 0x87, 20), (0x5F39, 0x9B, 32),
+    (0x5F0E, 0xD3, 20), (0x5F32, 0xF3, 0x6B),
+)
 
 
 @dataclass
 class MsbResponse:
     """A parsed pinpad answer.
 
-    ``complete`` is false when the answer carried no result code at all
-    (a TLV message without tags ``0x9B``/``0xA5``) or is an asynchronous
-    ``MasterCall``/``RunScreen`` request (``kind == 'notification'``, first
-    byte ``0xA0``/``0xC0``): such an answer is intermediate, not the end of
-    the operation, and the host must reply to it (see
-    :mod:`.mastercall`).
+    ``complete`` is false for a TLV message without a result code and for
+    asynchronous ``MasterCall``/``RunScreen`` requests
+    (``kind == 'notification'``).
     """
 
     code: int
@@ -66,13 +86,9 @@ class MsbResponse:
     complete: bool = True
     fields: dict[str, object] = field(default_factory=dict)
     tlvs: dict[int, bytes] = field(default_factory=dict)
-    #: RequestID echoed by the pinpad (tag ``0x5F0A`` in a tagged answer,
-    #: read by ``PilotTtkReader::Read`` into ``PilotResult``); ``None``
-    #: when the answer carries none (short/fixed formats).
+    #: RequestID echoed by the pinpad (tag ``5F0A``), if present.
     request_id: int | None = None
-    #: Message id from the frame header (bytes 3..6 LE).  For
-    #: ``MasterCall``/``RunScreen`` requests the host echoes it with the
-    #: high bit set in its ``Response`` (``commands.response_message``).
+    #: Message id from the frame header, echoed in the Response.
     msg_id: int | None = None
 
     @property
@@ -81,7 +97,7 @@ class MsbResponse:
 
     @property
     def request_id_hex(self) -> str | None:
-        """RequestID as the 8-digit hex string used by ``sb_pilot``."""
+        """RequestID as an 8-digit hex string."""
         return None if self.request_id is None else f'{self.request_id:08X}'
 
     @property
@@ -90,10 +106,7 @@ class MsbResponse:
 
 
 def parse_response(message: Message) -> MsbResponse:
-    """Parse an answer message the way ``RecvPinpadMMCommand`` does.
-
-    Raises :class:`ValueError` if the message is too short to be an answer.
-    """
+    """Parse an answer message; raise :class:`ValueError` if too short."""
     data = message.data
     if len(data) < 7:
         raise ValueError(f'answer is too short: {data.hex(" ")}')
@@ -105,11 +118,6 @@ def parse_response(message: Message) -> MsbResponse:
             f'truncated answer: {len(content)} of {length} content bytes'
         )
 
-    # Asynchronous MasterCall/RunScreen requests are handled by the caller
-    # loop in upnixmn.out and never reach RecvPinpadMMCommand; the host
-    # answers them and the operation result still has to come.  (Observed
-    # live: 0xA0 frame right after payment asking to open a TCP connection
-    # to the bank host.)
     if type_byte in NOTIFICATION_TYPES:
         msg_id = int.from_bytes(data[3:7], 'little')
         return MsbResponse(
@@ -117,9 +125,8 @@ def parse_response(message: Message) -> MsbResponse:
             fields=_notification_fields(content, msg_id),
         )
 
-    # Short answers: the first payload byte is the status.
-    if length == 2 and type_byte == 0x0E:
-        code = int.from_bytes(content[:2], 'little')
+    if length == RESPONSE_CODE_SIZE and type_byte == SHORT_ANSWER_TYPE:
+        code = int.from_bytes(content[:RESPONSE_CODE_SIZE], 'little')
         if code:
             return MsbResponse(code, 'short')
     elif type_byte:
@@ -127,21 +134,17 @@ def parse_response(message: Message) -> MsbResponse:
     elif length == 6:
         return MsbResponse(int.from_bytes(content[4:6], 'little'), 'short')
 
-    # Everything else goes through the message reader.  A reader error is
-    # replaced by 0x1008 (ERR_WRONG_REPLY) by RecvPinpadMMCommand.
-    if len(content) <= 2:
+    if len(content) <= RESPONSE_CODE_SIZE:
         return MsbResponse(ERR_WRONG_REPLY, 'fixed')
-    if content[:2] == b'\xff\xfe':
+    if content[:2] == TLV_PREFIX:
         return _parse_tagged(content[2:])
     return _parse_fixed(content)
 
 
 def _notification_fields(content: bytes, msg_id: int) -> dict[str, object]:
-    """Fields of a ``MasterCall`` request content.
+    """Fields of a MasterCall request content.
 
-    Layout (``MsbPilotEnv::MasterCallComms`` reads the same offsets, shifted
-    by its 13-byte internal header): ``[instruction][device][echo]
-    [sub-length:2 LE][payload:sub-length]``.
+    Layout: ``[instruction][device][echo][sub-length:2 LE][payload]``.
     """
     fields: dict[str, object] = {'content': content, 'msg_id': msg_id}
     if len(content) >= 1:
@@ -160,7 +163,7 @@ def _notification_fields(content: bytes, msg_id: int) -> dict[str, object]:
 
 
 def _parse_fixed(content: bytes) -> MsbResponse:
-    """Fixed format answer (``PilotMsbReader::Read`` without FF FE)."""
+    """Fixed-format answer."""
     if len(content) <= FIXED_MIN_LENGTH:
         return MsbResponse(ERR_WRONG_REPLY, 'fixed')
 
@@ -175,7 +178,7 @@ def _parse_fixed(content: bytes) -> MsbResponse:
         chunk = take(offset, size)
         if chunk is None:
             return None
-        return chunk.split(b'\x00', 1)[0].decode('latin-1')
+        return chunk.split(TEXT_TERMINATOR, 1)[0].decode('latin-1')
 
     def number(offset: int, size: int) -> int | None:
         chunk = take(offset, size)
@@ -185,48 +188,38 @@ def _parse_fixed(content: bytes) -> MsbResponse:
         if offset >= len(content):
             return None
         chunk = content[offset:]
-        end = chunk.find(b'\x00')
+        end = chunk.find(TEXT_TERMINATOR)
         return chunk if end < 0 else chunk[:end]
 
-    # Field names follow the offsets inside PilotResult (upnixmn.out).
-    for name, offset, size in (
-        ('f_06', 2, 7), ('f_0d', 9, 13), ('f_1a', 0x16, 5),
-        ('f_1f', 0x2F, 6), ('f_2d', 0x5E, 9), ('f_40', 0x77, 13),
-    ):
+    for name, offset, size in FIXED_TEXT_FIELDS:
         value = text(offset, size)
         if value is not None:
             fields[name] = value
-    for name, offset in (('f_89', 0x1B), ('f_5f05', 0x35),
-                         ('f_8f', 0x67)):
+    for name, offset in FIXED_TLV_FIELDS:
         value = rest(offset)
         if value is not None:
             tlvs[int(name[2:], 16)] = value
-    for name, offset, size in (
-        ('f_38', 0x55, 4), ('f_3c', 0x59, 4), ('f_50', 0xC1, 4),
-        ('f_54', 0xC5, 4), ('f_58', 0xC9, 2), ('f_5c', 0xCB, 4),
-        ('f_60', 0xCF, 4),
-    ):
+    for name, offset, size in FIXED_NUMBER_FIELDS:
         value = number(offset, size)
         if value is not None:
             fields[name] = value
-    for name, offset in (('f_2c', 0x5D), ('f_4d', 0xBB), ('f_4e', 0xC0)):
+    for name, offset in FIXED_BYTE_FIELDS:
         chunk = take(offset, 1)
         if chunk is not None:
             fields[name] = chunk[0]
-    for tag, offset, size in ((0x5F36, 0x87, 20), (0x5F39, 0x9B, 32),
-                              (0x5F0E, 0xD3, 20), (0x5F32, 0xF3, 0x6B)):
+    for tag, offset, size in FIXED_EMBEDDED_TLVS:
         chunk = take(offset, size)
         if chunk is not None:
             tlvs[tag] = chunk
 
     return MsbResponse(
-        int.from_bytes(content[:2], 'little'), 'fixed',
+        int.from_bytes(content[:RESPONSE_CODE_SIZE], 'little'), 'fixed',
         fields=fields, tlvs=tlvs,
     )
 
 
 def _parse_tagged(tlv_data: bytes) -> MsbResponse:
-    """TLV answer (``PilotTtkReader::Read``)."""
+    """TLV answer."""
     items = parse_tlv(tlv_data)
     if not items:
         return MsbResponse(ERR_WRONG_REPLY, 'tagged')
@@ -235,16 +228,14 @@ def _parse_tagged(tlv_data: bytes) -> MsbResponse:
     code_taken = False
     request_id: int | None = None
     for tag, value in items:
-        if tag == 0x5F0A and request_id is None and len(value) >= 4:
-            # RequestID: DWORD little-endian (PilotTtkReader::Read).
-            request_id = int.from_bytes(value[:4], 'little')
-        elif tag == 0xA5 and not code_taken:
-            # Application label: StrToInt of the value, takes precedence
-            # over a later 0x9B.
-            text = value.decode('latin-1').split('\x00', 1)[0].strip()
-            code = (int(text) & 0xFFFF) if text.isdigit() else 0
+        if tag == TAG_REQUEST_ID and request_id is None and len(value) >= REQUEST_ID_SIZE:
+            request_id = int.from_bytes(value[:REQUEST_ID_SIZE], 'little')
+        elif tag == TAG_APP_LABEL and not code_taken:
+            # Application label takes precedence over a later response code.
+            text = value.decode('latin-1').split(TEXT_TERMINATOR_CHAR, 1)[0].strip()
+            code = (int(text) & CODE_MASK) if text.isdigit() else 0
             code_taken = True
-        elif tag == 0x9B and not code_taken and len(value) > 1:
+        elif tag == TAG_RESPONSE_CODE and not code_taken and len(value) > 1:
             code = parse_response_code(value)
             code_taken = True
 
@@ -273,12 +264,12 @@ def _read_tag(data: bytes, index: int) -> tuple[int | None, int]:
         return None, index
     tag = data[index]
     index += 1
-    if tag & 0x1F == 0x1F:
+    if tag & TAG_HIGH_NUMBER == TAG_HIGH_NUMBER:
         while index < len(data):
             byte = data[index]
             tag = (tag << 8) | byte
             index += 1
-            if not byte & 0x80:
+            if not byte & TAG_CONTINUATION:
                 break
         else:
             return None, index
@@ -290,10 +281,9 @@ def _read_length(data: bytes, index: int) -> tuple[int | None, int]:
         return None, index
     first = data[index]
     index += 1
-    if first < 0x80:
+    if first < LENGTH_LONG:
         return first, index
-    count = first & 0x7F
+    count = first & LENGTH_MASK
     if count == 0 or index + count > len(data):
-        # Indefinite length is not used by the pinpad.
         return None, index
     return int.from_bytes(data[index:index + count], 'big'), index + count

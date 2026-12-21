@@ -20,20 +20,21 @@ from .frame import (
     split_blocks,
 )
 
-USB_VID = 0x1234
-USB_PID = 0x0101
+#: Legacy USB id of the IM20 pinpad.
+USB_ID_LEGACY = (0x1234, 0x0101)
+#: USB id of the IM20 pinpad in its native mode.
+USB_ID_IM20 = (0x2FB8, 0x110C)
+#: USB ids of Sberbank pinpads speaking Pilot MSB.  The same hardware
+#: enumerates with either id depending on firmware/mode.
+PINPAD_USB_IDS = frozenset({USB_ID_LEGACY, USB_ID_IM20})
 
-#: USB ids of Sberbank pinpads speaking Pilot MSB.  The same IM20 hardware
-#: enumerates as ``1234:0101`` or ``2fb8:110c`` depending on firmware/mode.
-PINPAD_USB_IDS = frozenset({(0x1234, 0x0101), (0x2FB8, 0x110C)})
-
+#: Prefix of the CDC ACM ports exposed by the pinpad.
+TTY_ACM_PREFIX = 'ttyACM'
 #: Called with ``('tx'|'rx', raw_frame)`` for every frame on the wire.
 TraceFunc = Callable[[str, bytes], None]
 
-#: How long a partially received multi-block message is kept while waiting
-#: for its remaining blocks.  The pinpad sends consecutive blocks with a
-#: few tens of milliseconds between them, but a ``receive(0.2)`` deadline
-#: can expire between two blocks -- the buffer must survive that.
+#: How long a partially received multi-block message is kept between blocks.
+#: A ``receive(0.2)`` deadline can expire mid-message; the buffer survives it.
 BLOCK_ASSEMBLY_TIMEOUT = 2.0
 
 
@@ -57,11 +58,9 @@ def find_pinpad_ports(vid: int | None = None, pid: int | None = None,
                       usb_ids=None, tty_root=None) -> list[str]:
     """Return tty devices belonging to Sberbank pinpads.
 
-    By default every id in :data:`PINPAD_USB_IDS` matches; pass ``vid``/``pid``
-    or ``usb_ids`` to look for a specific device instead.  Both ``ttyACM*``
-    (CDC ACM) and ``ttyUSB*`` (vendor serial) are supported; the IM20 exposes
-    two CDC ACM interfaces, so more than one port may match the same device.
-    ``tty_root`` exists for tests (fake sysfs tree).
+    Matches every id in :data:`PINPAD_USB_IDS` unless ``vid``/``pid`` or
+    ``usb_ids`` are given.  Only CDC ACM ports (``ttyACM*``) are considered;
+    one device may expose several ports.  ``tty_root`` is for tests.
     """
     if usb_ids is not None:
         ids = frozenset(usb_ids)
@@ -74,7 +73,7 @@ def find_pinpad_ports(vid: int | None = None, pid: int | None = None,
     if not root.is_dir():
         return ports
     for entry in root.iterdir():
-        if not entry.name.startswith(('ttyACM', 'ttyUSB')):
+        if not entry.name.startswith(TTY_ACM_PREFIX):
             continue
         device = entry / 'device'
         if not device.exists():
@@ -110,8 +109,7 @@ class MsbTransport:
         self._serial.reset_input_buffer()
         self._reader = FrameReader()
         self._write_lock = threading.Lock()
-        # Multi-block messages are assembled across receive() calls; a
-        # receive() timeout must not discard already received blocks.
+        # Blocks are assembled across receive() calls; timeouts keep them.
         self._pending_blocks: list[bytes] = []
         self._block_deadline: float | None = None
 
@@ -121,12 +119,7 @@ class MsbTransport:
 
     def send(self, message: Message, wait_ack: bool = True,
              timeout: float | None = None) -> None:
-        """Send a logical message, splitting it into frame blocks if needed.
-
-        A NAK from the pinpad asks us to resend the last block
-        (``tspSendFrameMSB`` in ``upnixmn.out``), so each block may be
-        written more than once.
-        """
+        """Send a message, splitting it into blocks and retrying on NAK."""
         effective_timeout = self.timeout if timeout is None else timeout
         with self._write_lock:
             for type_byte, chunk in split_blocks(message.data):
@@ -146,12 +139,7 @@ class MsbTransport:
                         f'{MAX_BLOCK_RETRIES} times')
 
     def _wait_ack(self, timeout: float) -> str | None:
-        """Wait for a block acknowledgement.
-
-        Returns ``None`` for a positive acknowledgement and ``'nak'`` when
-        the pinpad asks for a retransmission.  Other bytes between frames
-        are buffered as possible unsolicited frames.
-        """
+        """Wait for an ACK; return ``'nak'`` if the block must be resent."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             chunk = self._serial.read(1)
@@ -165,11 +153,7 @@ class MsbTransport:
         raise PinpadTimeoutError('pinpad did not acknowledge the request')
 
     def receive(self, timeout: float | None = None) -> Message:
-        """Receive a logical message, reassembling frame blocks if needed.
-
-        Corrupt frames are acknowledged with a NAK so the pinpad can
-        retransmit them instead of leaving the operation hanging.
-        """
+        """Receive a message, reassembling blocks and NAKing corrupt frames."""
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         while time.monotonic() < deadline:
             # Drop a half-finished message only after its own deadline,
