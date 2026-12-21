@@ -215,6 +215,7 @@ class SberPinPad:
                               request_id: int | None) -> PaymentResult:
         transport = self._require_transport()
         self._cancel.clear()
+        expected_timer = message.data[3:6]
         try:
             self._handshake(transport)
             transport.send(message)
@@ -246,12 +247,15 @@ class SberPinPad:
                     continue
                 if not response.complete:
                     continue
+                if raw.data[3:6] != expected_timer:
+                    logger.warning('Stale answer from a previous operation, ignored')
+                    continue
                 return self._result_from_response(
                     response, raw, messages, request_id)
 
             # User cancellation or deadline: release the terminal the same
             # way in both cases and collect the final answer if it arrives.
-            final = self._abort_until_answer(transport)
+            final = self._abort_until_answer(transport, expected_timer)
             if final is not None:
                 raw, response = final
                 messages.append(raw)
@@ -279,6 +283,7 @@ class SberPinPad:
     # -- terminal release --------------------------------------------------
 
     def _abort_until_answer(self, transport: MsbTransport,
+                            expected_timer: bytes | None = None,
                             budget: float | None = None):
         """Send abort repeatedly until a final answer or a bounded wait."""
         budget = self.cancel_grace if budget is None else budget
@@ -296,7 +301,9 @@ class SberPinPad:
                 response = parse_response(raw)
             except ValueError:
                 continue
-            if response.kind != 'notification' and response.complete:
+            if (response.kind != 'notification' and response.complete
+                    and (expected_timer is None
+                         or raw.data[3:6] == expected_timer)):
                 return raw, response
         return None
 

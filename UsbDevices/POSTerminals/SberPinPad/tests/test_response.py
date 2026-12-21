@@ -53,9 +53,10 @@ def tlv(tag: int, value: bytes) -> bytes:
     return encoded + length + value
 
 
-def answer(content: bytes, type_byte: int = 0) -> Message:
+def answer(content: bytes, type_byte: int = 0, request: Message | None = None) -> Message:
+    timer = request.data[3:6] if request is not None else b'\x00\x00\x00'
     return Message(0, bytes([type_byte]) + len(content).to_bytes(2, 'little')
-                   + b'\x00\x00\x00\x80' + content)
+                   + timer + b'\x80' + content)
 
 
 def fixed_content(code: int = 4405, length: int = 0x60) -> bytes:
@@ -89,7 +90,14 @@ class FakeTransport:
         if not self.responses:
             raise PinpadTimeoutError('no more answers')
         item = self.responses.pop(0)
-        return item(self.sent[-1]) if callable(item) else item
+        if callable(item):
+            return item(self.sent[-1])
+        # Static answers in tests carry a zero timer: replace it with the
+        # timer of the command just sent, as the pinpad echoes it.
+        if item.data[3:6] == b'\x00\x00\x00':
+            data = item.data[:3] + self.sent[-1].data[3:6] + item.data[6:]
+            return Message(item.type, data)
+        return item
 
     def close(self):
         pass
@@ -158,7 +166,7 @@ class TestPay(unittest.TestCase):
             observe.append(pinpad.is_busy)
             if len(observe) == 1:  # handshake answer echoes the request timer
                 return connect_answer(pinpad._transport.sent[-1])
-            return answer(fixed_content(0))
+            return answer(fixed_content(0), request=pinpad._transport.sent[-1])
 
         pinpad._transport.receive = receive
         result = pinpad.pay(100)
@@ -175,7 +183,7 @@ class TestPay(unittest.TestCase):
             observe.append(pinpad.is_busy)
             if len(observe) == 1:
                 return connect_answer(pinpad._transport.sent[-1])
-            return answer(fixed_content(0))
+            return answer(fixed_content(0), request=pinpad._transport.sent[-1])
 
         pinpad._transport.receive = receive
         pinpad.wait_card(100)
@@ -244,6 +252,26 @@ class TestPay(unittest.TestCase):
                   if m.data[:1] == bytes([CMD_ABORT])]
         self.assertGreater(len(aborts), 1)
 
+    def test_stale_answer_is_ignored(self):
+        pinpad = make_pinpad([])
+        stale = answer(fixed_content(2000))
+        current = [0]
+
+        def receive(timeout=None):
+            current[0] += 1
+            if current[0] == 1:
+                return connect_answer(pinpad._transport.sent[-1])
+            if current[0] == 2:
+                return stale
+            request = pinpad._transport.sent[-1]
+            good = answer(fixed_content(0))
+            return Message(0, good.data[:3] + request.data[3:6] + good.data[6:])
+
+        pinpad._transport.receive = receive
+        result = pinpad.pay(100)
+        self.assertIs(result.status, PaymentStatus.APPROVED)
+        self.assertEqual(result.code, 0)
+
     def test_approved(self):
         pinpad = make_pinpad([connect_answer, answer(fixed_content(0))])
         result = pinpad.pay(100)
@@ -309,7 +337,7 @@ class TestPay(unittest.TestCase):
                 self.calls += 1
                 if self.calls == 2:
                     raise PinpadTimeoutError('final answer is delayed')
-                return answer(fixed_content(0)) if self.calls >= 3 \
+                return answer(fixed_content(0), request=pinpad._transport.sent[-1]) if self.calls >= 3 \
                     else super().receive(timeout)
 
         pinpad._transport = DelayedTransport([connect_answer])
