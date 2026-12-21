@@ -340,6 +340,68 @@ class TestPay(unittest.TestCase):
         self.assertEqual(replies[0].data.hex(' '),
                          '00 07 00 01 00 00 80 01 19 00 02 00 03 00')
 
+    def test_async_read_notification_then_data_fetch(self):
+        from UsbDevices.POSTerminals.SberPinPad.mastercall import MasterCallHandler
+        from UsbDevices.POSTerminals.SberPinPad.tests.test_mastercall import (
+            FakeSocket,
+            open_payload,
+        )
+
+        class DelayedSocket(FakeSocket):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def recv(self, size):
+                self.calls += 1
+                if self.calls == 1:
+                    return b''
+                if not self.to_recv:
+                    self.to_recv.extend(b'RESP')
+                return super().recv(size)
+
+        def factory(address, timeout=None):
+            return DelayedSocket()
+
+        def mc(instruction, payload=b'', msg_id=1):
+            content = (bytes([instruction, 0x19, 0])
+                       + len(payload).to_bytes(2, 'little') + payload)
+            data = (b'\xa0' + len(content).to_bytes(2, 'little')
+                    + msg_id.to_bytes(4, 'little') + content)
+            return Message(0, data)
+
+        def read_payload(timeout_ms=0, flag=0):
+            return ((9945).to_bytes(2, 'little')
+                    + timeout_ms.to_bytes(4, 'little') + bytes([flag]))
+
+        approved = (b'\xff\xfe' + tlv(0x9B, b'00') + tlv(0x9F0D, b'x'))
+        pinpad = make_pinpad([
+            connect_answer,
+            mc(1, open_payload(), msg_id=1),
+            mc(3, b'ABC', msg_id=2),
+            mc(2, read_payload(timeout_ms=0, flag=1), msg_id=3),
+            mc(2, read_payload(timeout_ms=300, flag=0), msg_id=4),
+            answer(approved),
+        ])
+        pinpad._mastercall = MasterCallHandler(socket_factory=factory)
+        result = pinpad.pay(100)
+        self.assertIs(result.status, PaymentStatus.APPROVED)
+        sent = pinpad._transport.sent
+        notifies = [m for m in sent if m.data[:1] == b'\xa8']
+        self.assertEqual(len(notifies), 1)
+        self.assertEqual(
+            notifies[0].data.hex(' '),
+            'a8 07 00 00 00 00 00 02 19 00 02 00 04 00')
+        self.assertTrue(any(m.data.endswith(b'RESP') for m in sent))
+
+    def test_tagged_4521_text_is_not_binary_garbage(self):
+        content = b'\xff\xfe' + tlv(0xA5, b'4521') + tlv(0x9F0D, b'x')
+        pinpad = make_pinpad([connect_answer, answer(content)])
+        result = pinpad.pay(100)
+        self.assertIs(result.status, PaymentStatus.DECLINED)
+        self.assertEqual(result.code, 4521)
+        self.assertEqual(result.text, 'Операция не прошла')
+
     def test_screen_notification_then_cancelled(self):
         notification = Message(0, SCREEN_NOTIFICATION_DATA)
         pinpad = make_pinpad([connect_answer, notification,

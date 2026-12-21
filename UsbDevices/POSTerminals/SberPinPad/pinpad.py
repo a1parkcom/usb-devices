@@ -90,7 +90,14 @@ class SberPinPad:
         if mastercall_handler is not None:
             self._mastercall: MasterCallHandler | None = mastercall_handler
         else:
-            self._mastercall = MasterCallHandler() if lan_proxy else None
+            self._mastercall = (MasterCallHandler(socket_trace=trace)
+                                if lan_proxy else None)
+        if (trace is not None and self._mastercall is not None
+                and getattr(self._mastercall, 'socket_trace', None) is None):
+            try:
+                self._mastercall.socket_trace = trace
+            except Exception:
+                pass
 
         if port is not None:
             self._transport = MsbTransport(port, baudrate, timeout, trace)
@@ -181,6 +188,14 @@ class SberPinPad:
                     transport.send(abort())
                     last_abort = time.monotonic()
                     aborted = True
+                # Unsolicited 0xA8 notifications for asynchronous LAN reads
+                # (CommsReadNotifyHandler in sb_pilot): the pinpad then
+                # issues a Read to fetch the announced bytes.
+                for notify in self._pending_notifications():
+                    try:
+                        transport.send(notify)
+                    except (PinpadError, OSError):
+                        pass
                 try:
                     raw = transport.receive(0.2)
                 except PinpadTimeoutError:
@@ -203,7 +218,13 @@ class SberPinPad:
                 # operation: sb_pilot finishes as soon as RecvPinpadMMCommand
                 # returns a code (0 means success).
                 status = classify_code(response.code)
-                text = response.message or screen_text(raw.data)
+                # Tagged answers are binary TLV: screen_text() on them only
+                # produces garbage.  Their text comes from describe_code()
+                # (e.g. 4521) or stays empty; the numeric code is printed
+                # separately by callers.
+                text = response.message
+                if not text and response.kind != 'tagged':
+                    text = screen_text(raw.data)
                 # The RequestID echoed in a tagged answer is authoritative;
                 # fall back to the one sent with the operation.
                 rid = response.request_id if response.request_id is not None else request_id
@@ -217,13 +238,29 @@ class SberPinPad:
                     last = parse_response(messages[-1])
                 except ValueError:
                     last = None
-                if last is not None and last.kind != 'notification':
+                if (last is not None and last.kind != 'notification'
+                        and last.kind != 'tagged'):
                     text = screen_text(messages[-1].data)
             return PaymentResult(status=status, messages=messages, text=text,
                                  request_id=request_id)
         finally:
             with self._lock:
                 self._active = False
+
+    def _pending_notifications(self) -> list[Message]:
+        handler = getattr(self, '_mastercall', None)
+        if handler is None:
+            if not hasattr(self, '_mastercall'):
+                handler = self._mastercall = MasterCallHandler()
+            else:
+                return []
+        poll = getattr(handler, 'poll_notifications', None)
+        if poll is None:
+            return []
+        try:
+            return list(poll() or [])
+        except Exception:
+            return []
 
     def _answer_notification(self, transport, response: MsbResponse) -> None:
         handler = getattr(self, '_mastercall', None)

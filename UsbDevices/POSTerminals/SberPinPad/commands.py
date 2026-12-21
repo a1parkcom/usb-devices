@@ -26,6 +26,10 @@ CMD_ABORT = 0x5B
 CMD_RESPONSE = 0x00
 CMD_MASTER_CALL = 0xA0
 CMD_RUN_SCREEN = 0xC0
+#: Unsolicited host notification (``CommsReadNotifyHandler::GetNotify`` in
+#: ``sb_pilot``): "socket data is available, read it".  The body itself
+#: carries no payload bytes, only the available byte count.
+CMD_NOTIFY_READ = 0xA8
 
 TAG_AMOUNT = 0x5F34
 TAG_OPERATION = 0x5F07
@@ -205,6 +209,24 @@ def response_message(message_id: int, body: bytes = b'',
 
 #: Alias with the name used by the protocol layers for these answers.
 mastercall_response = response_message
+
+
+def read_notify_message(device: int, count: int) -> Message:
+    """Build the unsolicited ``0xA8`` "data available" notification.
+
+    Mirrors ``CommsReadNotifyHandler::GetNotify``: type ``0xA8``, message
+    id ``0`` (the zeroed ``LongMessage`` in ``SendNotifications``), body
+    ``[Read][device][0][02 00][count:2 LE]``.  A negative count is reported
+    as ``0xFFFF`` there; counts above the 16-bit field are clamped.
+    """
+    if not 0 <= device <= 0xFF:
+        raise ValueError(f'device out of range: {device}')
+    announced = 0xFFFF if count < 0 else min(count, 0xFFFF)
+    body = (bytes([0x02, device, 0x00]) + (2).to_bytes(2, 'little')
+            + announced.to_bytes(2, 'little'))
+    data = (bytes([CMD_NOTIFY_READ]) + len(body).to_bytes(2, 'little')
+            + (0).to_bytes(4, 'little') + body)
+    return Message(TYPE_COMMAND, data)
 
 
 @dataclass(frozen=True)

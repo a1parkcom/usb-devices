@@ -71,13 +71,15 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             parser.error(f'invalid --request-id: {exc}')
 
+    trace_printer = make_trace_printer() if args.trace else None
     handler = None
     if not args.no_lan_proxy:
         handler = MasterCallHandler(open_variant=args.master_open_variant,
                                     open_status=args.master_open_status,
-                                    hs_flag=args.master_open_hs)
+                                    hs_flag=args.master_open_hs,
+                                    socket_trace=trace_printer)
     pinpad = SberPinPad(port=args.port,
-                        trace=make_trace_printer() if args.trace else None,
+                        trace=trace_printer,
                         mastercall_handler=handler,
                         lan_proxy=not args.no_lan_proxy)
     try:

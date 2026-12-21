@@ -16,7 +16,7 @@ from .frame import (
     decode,
     encode,
 )
-from .commands import response_message
+from .commands import read_notify_message, response_message
 from .mastercall import MasterCallHandler
 from .pinpad import PaymentResult, SberPinPad
 from .response import MsbResponse, parse_response, parse_tlv
@@ -54,6 +54,7 @@ __all__ = [
     'decode',
     'encode',
     'MasterCallHandler',
+    'read_notify_message',
     'response_message',
     'PaymentResult',
     'PaymentStatus',

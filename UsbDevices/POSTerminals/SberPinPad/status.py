@@ -123,6 +123,9 @@ CODE_MESSAGES: dict[int, str] = {
     4497: 'Повторите операцию позже',
     4498: 'МАС-код неверен',
     4499: 'Ошибка формата',
+    # ERR_NO_LINK_AUTO_CANC_OK in errors.h: the link dropped mid-operation
+    # and the pinpad auto-cancelled it; retrying is the documented hint.
+    4521: 'Операция не прошла',
     5015: 'Операция отменена клиентом',
     5103: 'Карта в стоп-листе',
     5109: 'Срок действия карты истек',
