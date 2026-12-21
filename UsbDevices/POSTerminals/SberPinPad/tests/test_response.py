@@ -106,12 +106,12 @@ def make_pinpad(responses) -> SberPinPad:
 
     pinpad = SberPinPad.__new__(SberPinPad)
     pinpad.timeout = 1.0
+    pinpad.cancel_grace = 5.0
     pinpad._transport = FakeTransport(responses)
     pinpad._info = None
     pinpad._cancel = threading.Event()
-    pinpad._lock = threading.Lock()
     pinpad._operation_lock = threading.Lock()
-    pinpad._active = False
+    pinpad._ids_lock = threading.Lock()
     pinpad._used_request_ids = set()
     pinpad._mastercall = MasterCallHandler(socket_factory=no_network)
     return pinpad
@@ -182,11 +182,32 @@ class TestPay(unittest.TestCase):
         self.assertEqual(observe, [True, True])
         self.assertFalse(pinpad.is_busy)
 
+    def test_stale_handshake_answer_is_retried(self):
+        pinpad = make_pinpad([])
+        stale = connect_answer(Message(0, b'\x50\x00\x00\x00'))
+        fresh = [0]
+
+        def receive(timeout=None):
+            fresh[0] += 1
+            if fresh[0] == 1:
+                return stale
+            request = pinpad._transport.sent[-1]
+            return connect_answer(Message(0, request.data))
+
+        pinpad._transport.receive = receive
+        pinpad._transport.reset = lambda: None
+        pinpad._release = lambda transport: None
+        self.assertIsNotNone(pinpad.check())
+        self.assertGreaterEqual(fresh[0], 2)
+
     def test_busy_payment_is_rejected(self):
         pinpad = make_pinpad([])
-        pinpad._active = True
-        with self.assertRaises(PinpadBusyError):
-            pinpad.pay(100)
+        pinpad._operation_lock.acquire()
+        try:
+            with self.assertRaises(PinpadBusyError):
+                pinpad.pay(100)
+        finally:
+            pinpad._operation_lock.release()
         self.assertEqual(pinpad._transport.sent, [])
 
     def test_reused_request_id_gets_a_fresh_one(self):
@@ -200,7 +221,7 @@ class TestPay(unittest.TestCase):
     def test_failed_send_aborts_and_cleans_up(self):
         pinpad = make_pinpad([])
         cleaned = []
-        pinpad._cleanup = lambda transport: cleaned.append(True)
+        pinpad._release = lambda transport: cleaned.append(True)
 
         class FailingTransport(FakeTransport):
             def send(self, message, wait_ack=True, timeout=None):
@@ -213,6 +234,15 @@ class TestPay(unittest.TestCase):
             pinpad.pay(100)
         self.assertEqual(cleaned, [True])
         self.assertFalse(pinpad.is_busy)
+
+    def test_timeout_sends_repeated_aborts(self):
+        pinpad = make_pinpad([connect_answer])
+        pinpad.cancel_grace = 0.3
+        result = pinpad.pay(100, timeout=0.1)
+        self.assertIs(result.status, PaymentStatus.TIMEOUT)
+        aborts = [m for m in pinpad._transport.sent
+                  if m.data[:1] == bytes([CMD_ABORT])]
+        self.assertGreater(len(aborts), 1)
 
     def test_approved(self):
         pinpad = make_pinpad([connect_answer, answer(fixed_content(0))])

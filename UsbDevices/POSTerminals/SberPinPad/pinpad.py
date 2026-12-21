@@ -6,8 +6,6 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-logger = logging.getLogger(__name__)
-
 from .commands import (
     PinpadInfo,
     abort,
@@ -35,14 +33,16 @@ from .transport import (
     find_pinpad_ports,
 )
 
-#: Interval between abort frames during cancellation.
+logger = logging.getLogger(__name__)
+
+#: Interval between abort frames while the terminal is being released.
 ABORT_INTERVAL = 0.65
-#: Bounded wait for the pinpad to acknowledge a user-requested cancellation.
+#: Maximum time spent trying to release the terminal.
 CANCEL_GRACE = 5.0
-#: Number of abort frames sent when the operation timeout expires.
-GRACE_ABORT_COUNT = 3
-#: Wait for the final pinpad answer after each timeout abort.
-GRACE_WAIT = 0.5
+#: Handshake is short so a cancellation request is picked up quickly.
+HANDSHAKE_TIMEOUT = 3.0
+#: Maximum number of RequestIDs remembered to avoid terminal duplicates.
+MAX_REMEMBERED_REQUEST_IDS = 100
 
 
 @dataclass
@@ -78,6 +78,10 @@ class SberPinPad:
     While an operation runs, pinpad ``MasterCall`` (0xA0) and ``RunScreen``
     (0xC0) requests are answered automatically; LAN requests open a TCP
     connection to the address supplied by the pinpad.
+
+    Only one operation may run at a time.  A second call raises
+    :class:`PinpadBusyError`; the caller decides whether to cancel the
+    running operation first.
     """
 
     def __init__(self, port: str | None = None, baudrate: int = 115200,
@@ -87,9 +91,9 @@ class SberPinPad:
         self._transport: MsbTransport | None = None
         self._info: PinpadInfo | None = None
         self._cancel = threading.Event()
-        self._lock = threading.Lock()
+        # Single source of truth: held exactly while an operation runs.
         self._operation_lock = threading.Lock()
-        self._active = False
+        self._ids_lock = threading.Lock()
         self._used_request_ids: set[int] = set()
         self._mastercall = MasterCallHandler(socket_trace=trace)
 
@@ -122,8 +126,7 @@ class SberPinPad:
     @property
     def is_busy(self) -> bool:
         """True while an operation runs, including its handshake."""
-        with self._lock:
-            return self._active
+        return self._operation_lock.locked()
 
     @property
     def port(self) -> str:
@@ -133,24 +136,40 @@ class SberPinPad:
     def info(self) -> PinpadInfo | None:
         return self._info
 
-    def _handshake(self, transport: MsbTransport, timer: bytes | None = None) -> PinpadInfo:
-        transport.reset()
-        timer = timer if timer is not None else current_timer()
-        transport.send(connect(timer))
-        info = parse_info(transport.receive(self.timeout))
-        if info.timer != timer:
-            raise PinpadProtocolError(
-                f'pinpad echoed timer {info.timer.hex()} instead of {timer.hex()}'
-            )
-        return info
+    # -- handshake --------------------------------------------------------
+
+    def _handshake(self, transport: MsbTransport) -> PinpadInfo:
+        for attempt in range(2):
+            timer = current_timer()
+            transport.reset()
+            transport.send(connect(timer), timeout=HANDSHAKE_TIMEOUT)
+            try:
+                info = parse_info(transport.receive(HANDSHAKE_TIMEOUT))
+            except PinpadTimeoutError:
+                if self._cancel.is_set():
+                    raise
+                continue
+            if info.timer == timer:
+                return info
+            # A stale frame from the previous operation: release the
+            # terminal and try once with a fresh timer.
+            logger.warning('Stale handshake answer, retrying with a fresh timer')
+            self._release(transport)
+        raise PinpadProtocolError('pinpad did not echo the handshake timer')
 
     def check(self) -> PinpadInfo:
         """Handshake with the pinpad and return its identification."""
-        with self._operation_lock:
+        if not self._operation_lock.acquire(blocking=False):
+            raise PinpadBusyError('another operation is running')
+        try:
             transport = self._require_transport()
             info = self._handshake(transport)
             self._info = info
             return info
+        finally:
+            self._operation_lock.release()
+
+    # -- operations -------------------------------------------------------
 
     def pay(self, amount: int, timeout: float = 120.0,
             request_id: int | str | bytes | bytearray | None = None) -> PaymentResult:
@@ -160,57 +179,54 @@ class SberPinPad:
         a fresh one is generated when omitted.  Persist
         ``result.request_id`` to query the operation after a failure.
         """
-        with self._lock:
-            if self._active:
-                raise PinpadBusyError('another operation is running')
-            rid = generate_request_id() if request_id is None else parse_request_id(request_id)
-            if rid in self._used_request_ids:
-                logger.warning('RequestID %08X was already used, generating a fresh one', rid)
-                rid = generate_request_id()
-            self._used_request_ids.add(rid)
+        rid = self._new_request_id(request_id)
         return self._run_operation(payment(amount, request_id=rid), timeout,
                                    request_id=rid)
 
     def wait_card(self, amount: int = 0, timeout: float = 120.0,
                   request_id: int | str | bytes | bytearray | None = None) -> PaymentResult:
         """Wait for a card to be presented (``sb_pilot 53``)."""
-        with self._lock:
-            if self._active:
-                raise PinpadBusyError('another operation is running')
-            rid = None if request_id is None else parse_request_id(request_id)
+        rid = None if request_id is None else parse_request_id(request_id)
         return self._run_operation(wait_card(amount, request_id=rid), timeout,
                                    request_id=rid)
 
+    def _new_request_id(self, value: int | str | bytes | bytearray | None) -> int:
+        rid = generate_request_id() if value is None else parse_request_id(value)
+        with self._ids_lock:
+            if rid in self._used_request_ids:
+                logger.warning('RequestID %08X was already used, generating a fresh one', rid)
+                rid = generate_request_id()
+            self._used_request_ids.add(rid)
+            if len(self._used_request_ids) > MAX_REMEMBERED_REQUEST_IDS:
+                self._used_request_ids.clear()
+                self._used_request_ids.add(rid)
+        return rid
+
     def _run_operation(self, message: Message, timeout: float,
                        request_id: int | None = None) -> PaymentResult:
-        with self._operation_lock:
+        if not self._operation_lock.acquire(blocking=False):
+            raise PinpadBusyError('another operation is running')
+        try:
             return self._run_operation_locked(message, timeout, request_id)
+        finally:
+            self._operation_lock.release()
 
     def _run_operation_locked(self, message: Message, timeout: float,
                               request_id: int | None) -> PaymentResult:
         transport = self._require_transport()
-        with self._lock:
-            self._cancel.clear()
-            self._active = True
+        self._cancel.clear()
         try:
             self._handshake(transport)
             transport.send(message)
             messages: list[Message] = []
             deadline = time.monotonic() + timeout
             last_abort = 0.0
-            aborted = False
             cancel_started = 0.0
             while time.monotonic() < deadline:
                 now = time.monotonic()
                 if self._cancel.is_set():
-                    if not cancel_started:
-                        cancel_started = now
-                    if now - last_abort >= ABORT_INTERVAL:
-                        transport.send(abort())
-                        last_abort = now
-                        aborted = True
-                    if now - cancel_started >= self.cancel_grace:
-                        break
+                    cancel_started = now
+                    break
                 for notify in self._pending_notifications():
                     try:
                         transport.send(notify)
@@ -232,40 +248,62 @@ class SberPinPad:
                     continue
                 return self._result_from_response(
                     response, raw, messages, request_id)
-            grace = None
-            if not cancel_started:
-                grace = self._graceful_finish(transport)
-            if grace is not None:
-                raw, response = grace
+
+            # User cancellation or deadline: release the terminal the same
+            # way in both cases and collect the final answer if it arrives.
+            final = self._abort_until_answer(transport)
+            if final is not None:
+                raw, response = final
                 messages.append(raw)
                 return self._result_from_response(
                     response, raw, messages, request_id)
-            status = (PaymentStatus.CANCELLED
-                      if aborted or cancel_started else PaymentStatus.TIMEOUT)
+            status = (PaymentStatus.CANCELLED if cancel_started
+                      else PaymentStatus.TIMEOUT)
             text = ''
             if messages:
                 try:
                     last = parse_response(messages[-1])
                 except ValueError:
                     last = None
-                if (last is not None and last.kind != 'notification'
-                        and last.kind != 'tagged'):
+                if (last is not None and last.kind == 'short'):
                     text = screen_text(messages[-1].data)
             return PaymentResult(status=status, messages=messages, text=text,
                                  request_id=request_id)
         except (PinpadError, OSError) as exc:
             logger.warning('Pinpad operation failed, aborting: %s', exc)
-            self._cleanup(transport)
+            self._release(transport)
             raise
         finally:
-            with self._lock:
-                self._active = False
             transport.reset()
 
-    def _cleanup(self, transport: MsbTransport) -> None:
-        """Best-effort abort and release of LAN channels after a failure."""
+    # -- terminal release --------------------------------------------------
+
+    def _abort_until_answer(self, transport: MsbTransport,
+                            budget: float | None = None):
+        """Send abort repeatedly until a final answer or a bounded wait."""
+        budget = self.cancel_grace if budget is None else budget
+        deadline = time.monotonic() + budget
+        while time.monotonic() < deadline:
+            try:
+                transport.send(abort(), timeout=ABORT_INTERVAL)
+            except (PinpadError, OSError):
+                break
+            try:
+                raw = transport.receive(ABORT_INTERVAL)
+            except PinpadTimeoutError:
+                continue
+            try:
+                response = parse_response(raw)
+            except ValueError:
+                continue
+            if response.kind != 'notification' and response.complete:
+                return raw, response
+        return None
+
+    def _release(self, transport: MsbTransport) -> None:
+        """Best-effort release of the terminal and its LAN channels."""
         try:
-            transport.send(abort())
+            transport.send(abort(), timeout=ABORT_INTERVAL)
         except (PinpadError, OSError):
             pass
         handler = self._mastercall
@@ -291,24 +329,7 @@ class SberPinPad:
                              messages=messages, response=response,
                              request_id=rid)
 
-    def _graceful_finish(self, transport):
-        """Send abort a few times and wait for the pinpad's final answer."""
-        for _ in range(GRACE_ABORT_COUNT):
-            try:
-                transport.send(abort())
-            except (PinpadError, OSError):
-                break
-            try:
-                raw = transport.receive(GRACE_WAIT)
-            except PinpadTimeoutError:
-                continue
-            try:
-                response = parse_response(raw)
-            except ValueError:
-                continue
-            if response.kind != 'notification' and response.complete:
-                return raw, response
-        return None
+    # -- notifications ----------------------------------------------------
 
     def _pending_notifications(self) -> list[Message]:
         handler = self._mastercall
@@ -322,7 +343,7 @@ class SberPinPad:
         except Exception:
             return []
 
-    def _answer_notification(self, transport, response: MsbResponse) -> None:
+    def _answer_notification(self, transport: MsbTransport, response: MsbResponse) -> None:
         handler = self._mastercall
         if handler is None:
             return
@@ -337,6 +358,8 @@ class SberPinPad:
         except (PinpadError, OSError):
             pass
 
+    # -- lifecycle --------------------------------------------------------
+
     def request_cancel(self) -> None:
         """Set the cancellation flag without I/O (safe from any thread)."""
         self._cancel.set()
@@ -344,9 +367,7 @@ class SberPinPad:
     def cancel(self) -> None:
         """Request cancellation; send abort immediately if idle."""
         self.request_cancel()
-        with self._lock:
-            active = self._active
-        if not active:
+        if not self.is_busy:
             try:
                 self._require_transport().send(abort())
             except (PinpadError, OSError):
