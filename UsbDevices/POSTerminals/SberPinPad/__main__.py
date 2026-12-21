@@ -31,7 +31,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Sberbank Pilot pinpad (MSB protocol)')
     parser.add_argument('-p', '--port', help='serial port, e.g. /dev/ttyACM1')
     parser.add_argument('--timeout', type=float, default=120.0,
-                        help='operation timeout in seconds (default: 120)')
+                        help='operation timeout in seconds (default: 120; '
+                             'use at least 60 for a real payment)')
     parser.add_argument('--trace', action='store_true',
                         help='print every sent/received frame as hex to stderr')
     parser.add_argument('--no-lan-proxy', action='store_true',
@@ -63,6 +64,10 @@ def main(argv: list[str] | None = None) -> int:
                              help='unique operation identifier (see pay)')
     subparsers.add_parser('abort', help='send the abort command')
     args = parser.parse_args(argv)
+
+    if args.timeout < 60:
+        print('warning: --timeout < 60 is too short for a real payment; '
+              'the pinpad may stay on "подождите"', file=sys.stderr)
 
     request_id = None
     if getattr(args, 'request_id', None) is not None:

@@ -4,9 +4,16 @@ from pathlib import Path
 from unittest import mock
 
 from UsbDevices.POSTerminals.SberPinPad import transport as transport_module
-from UsbDevices.POSTerminals.SberPinPad.frame import ACK, Message, encode
+from UsbDevices.POSTerminals.SberPinPad.frame import (
+    ACK,
+    NAK,
+    Message,
+    block_ack,
+    encode,
+)
 from UsbDevices.POSTerminals.SberPinPad.transport import (
     MsbTransport,
+    PinpadProtocolError,
     find_pinpad_ports,
 )
 
@@ -113,6 +120,39 @@ class TestBlocks(unittest.TestCase):
             encode(Message(0x80, b'a' * 10)) + encode(Message(1, b'b' * 5)))
         self.assertEqual(port.receive(timeout=1), Message(0, b'a' * 10 + b'b' * 5))
         self.assertEqual(bytes(port._serial.written), bytes([0x06, ACK]))
+
+    def test_send_resends_block_after_nak(self):
+        seen = []
+        port = self.make(lambda direction, raw: seen.append((direction, raw)))
+        port._serial.to_read.extend(bytes([NAK, ACK]))
+        port.send(Message(0, b'abc'))
+        self.assertEqual([d for d, _ in seen], ['tx', 'nak', 'tx'])
+        self.assertEqual(seen[0][1], seen[2][1])
+
+    def test_send_gives_up_after_repeated_naks(self):
+        port = self.make(None)
+        port._serial.to_read.extend(bytes([NAK] * 8))
+        with self.assertRaises(PinpadProtocolError):
+            port.send(Message(0, b'abc'))
+
+
+class TestNak(unittest.TestCase):
+    def make(self, trace=None):
+        with mock.patch.object(transport_module.serial, 'Serial', FakeSerial):
+            return MsbTransport('/dev/fake', trace=trace)
+
+    def test_bad_frame_is_rejected_with_nak_and_resynced(self):
+        seen = []
+        port = self.make(lambda direction, raw: seen.append((direction, raw)))
+        answer = Message(0, b'\x00\x0e\x00\x01\x02\x03\x80\x35\x11')
+        raw = bytearray(encode(answer))
+        raw[5] ^= 0x01  # corrupt CRC
+        port._serial.to_read.extend(bytes(raw) + encode(answer))
+        self.assertEqual(port.receive(timeout=1), answer)
+        self.assertEqual(bytes(port._serial.written),
+                         bytes([NAK, block_ack(0)]))
+        self.assertIn(('bad-frame', bytes(raw)), seen)
+        self.assertIn(('nak', bytes([NAK])), seen)
 
 
 class TestFindPinpadPorts(unittest.TestCase):

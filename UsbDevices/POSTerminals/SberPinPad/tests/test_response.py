@@ -415,6 +415,33 @@ class TestPay(unittest.TestCase):
         result = pinpad.pay(100, timeout=0.1)
         self.assertIs(result.status, PaymentStatus.TIMEOUT)
 
+    def test_timeout_sends_abort_before_closing(self):
+        pinpad = make_pinpad([connect_answer])
+        result = pinpad.pay(100, timeout=0.1)
+        self.assertIs(result.status, PaymentStatus.TIMEOUT)
+        aborts = [m for m in pinpad._transport.sent if m.data[:1] == b'\x5b']
+        self.assertTrue(aborts)
+
+    def test_timeout_accepts_final_answer_during_grace_period(self):
+        pinpad = make_pinpad([connect_answer])
+
+        class DelayedTransport(FakeTransport):
+            def __init__(self, responses):
+                super().__init__(responses)
+                self.calls = 0
+
+            def receive(self, timeout=None):
+                self.calls += 1
+                if self.calls == 2:
+                    raise PinpadTimeoutError('final answer is delayed')
+                return answer(fixed_content(0)) if self.calls >= 3 \
+                    else super().receive(timeout)
+
+        pinpad._transport = DelayedTransport([connect_answer])
+        result = pinpad.pay(100, timeout=0.1)
+        self.assertIs(result.status, PaymentStatus.APPROVED)
+        self.assertEqual(result.code, 0)
+
     def test_explicit_request_id_is_sent_and_returned(self):
         pinpad = make_pinpad([connect_answer, answer(fixed_content(0))])
         result = pinpad.pay(100, request_id='6717EDC4')

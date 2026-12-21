@@ -33,6 +33,13 @@ from .transport import (
 
 ABORT_INTERVAL = 0.65
 
+#: How many abort frames to send when the operation timeout expires, and
+#: how long to wait for the pinpad's final answer after each one.  Without
+#: this the host closes the port while the pinpad is still in the middle of
+#: a MasterCall exchange and the screen stays on "подождите".
+GRACE_ABORT_COUNT = 3
+GRACE_WAIT = 0.5
+
 
 @dataclass
 class PaymentResult:
@@ -217,20 +224,17 @@ class SberPinPad:
                 # The first answer with a result code is the result of the
                 # operation: sb_pilot finishes as soon as RecvPinpadMMCommand
                 # returns a code (0 means success).
-                status = classify_code(response.code)
-                # Tagged answers are binary TLV: screen_text() on them only
-                # produces garbage.  Their text comes from describe_code()
-                # (e.g. 4521) or stays empty; the numeric code is printed
-                # separately by callers.
-                text = response.message
-                if not text and response.kind != 'tagged':
-                    text = screen_text(raw.data)
-                # The RequestID echoed in a tagged answer is authoritative;
-                # fall back to the one sent with the operation.
-                rid = response.request_id if response.request_id is not None else request_id
-                return PaymentResult(status=status, code=response.code,
-                                     text=text, messages=messages,
-                                     response=response, request_id=rid)
+                return self._result_from_response(
+                    response, raw, messages, request_id)
+            # The deadline expired.  Ask the pinpad to abort and give it a
+            # short grace period to finish the exchange before closing the
+            # port; otherwise its screen stays on "подождите".
+            grace = self._graceful_finish(transport)
+            if grace is not None:
+                raw, response = grace
+                messages.append(raw)
+                return self._result_from_response(
+                    response, raw, messages, request_id)
             status = PaymentStatus.CANCELLED if aborted else PaymentStatus.TIMEOUT
             text = ''
             if messages:
@@ -246,6 +250,43 @@ class SberPinPad:
         finally:
             with self._lock:
                 self._active = False
+
+    @staticmethod
+    def _result_from_response(response: MsbResponse, raw: Message,
+                              messages: list[Message],
+                              request_id: int | None) -> PaymentResult:
+        status = classify_code(response.code)
+        # Tagged answers are binary TLV: screen_text() on them only produces
+        # garbage.  Their text comes from describe_code() (e.g. 4521) or
+        # stays empty; the numeric code is printed separately by callers.
+        text = response.message
+        if not text and response.kind != 'tagged':
+            text = screen_text(raw.data)
+        # The RequestID echoed in a tagged answer is authoritative; fall
+        # back to the one sent with the operation.
+        rid = response.request_id if response.request_id is not None else request_id
+        return PaymentResult(status=status, code=response.code, text=text,
+                             messages=messages, response=response,
+                             request_id=rid)
+
+    def _graceful_finish(self, transport):
+        """Send abort a few times and wait for the pinpad's final answer."""
+        for _ in range(GRACE_ABORT_COUNT):
+            try:
+                transport.send(abort())
+            except (PinpadError, OSError):
+                break
+            try:
+                raw = transport.receive(GRACE_WAIT)
+            except PinpadTimeoutError:
+                continue
+            try:
+                response = parse_response(raw)
+            except ValueError:
+                continue
+            if response.kind != 'notification' and response.complete:
+                return raw, response
+        return None
 
     def _pending_notifications(self) -> list[Message]:
         handler = getattr(self, '_mastercall', None)

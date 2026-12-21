@@ -18,7 +18,8 @@ Logical messages longer than one frame are split into blocks
 UPOS Java sample): block ``i`` carries type ``i | 0x80`` except the final
 block, which carries type ``i``.  Each block is acknowledged separately --
 ``0x04`` (EOT) for the final block, ``0x07`` (BEL) for odd non-final blocks
-and ``0x06`` (ACK) for even non-final blocks.
+and ``0x06`` (ACK) for even non-final blocks.  A corrupt frame is rejected
+with ``0x15`` (NAK) and must be resent by the sender.
 """
 from __future__ import annotations
 
@@ -35,9 +36,13 @@ ACK = 0x04
 ACK_BLOCK = 0x06
 #: Acknowledgement of an odd non-final block (BEL).
 BEL = 0x07
+#: Negative acknowledgement (NAK): resend the last block.
+NAK = 0x15
 
 #: All block acknowledgement bytes.
 BLOCK_ACKS = frozenset({ACK, ACK_BLOCK, BEL})
+#: Maximum number of retransmissions of one block after a NAK.
+MAX_BLOCK_RETRIES = 3
 
 MAX_DATA_LENGTH = 0xFF
 
@@ -169,8 +174,21 @@ class FrameReader:
 
     def feed_frames(self, chunk: bytes) -> list[tuple[bytes, Message]]:
         """Like :meth:`feed` but keeps the raw wire bytes of every frame."""
+        frames, _ = self.feed_frames_detailed(chunk)
+        return frames
+
+    def feed_frames_detailed(
+            self, chunk: bytes) -> tuple[list[tuple[bytes, Message]],
+                                         list[bytes]]:
+        """Split a chunk into good frames and corrupt ones.
+
+        The transport layer needs to know about corrupt frames so it can
+        send a NAK and ask the pinpad to resend them; silently dropping
+        them leaves the pinpad waiting forever for a response.
+        """
         self._buffer.extend(chunk)
         frames: list[tuple[bytes, Message]] = []
+        corrupt: list[bytes] = []
         while True:
             start = self._buffer.find(b'\x02')
             if start < 0:
@@ -192,5 +210,6 @@ class FrameReader:
             try:
                 frames.append((raw, decode(raw)))
             except FrameError:
+                corrupt.append(raw)
                 continue
-        return frames
+        return frames, corrupt

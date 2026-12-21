@@ -91,6 +91,15 @@ class TestFrameReader(unittest.TestCase):
         frames = reader.feed_frames(bytes([ACK]) + HANDSHAKE_FRAME)
         self.assertEqual(frames, [(HANDSHAKE_FRAME, Message(0, HANDSHAKE_DATA))])
 
+    def test_detailed_feed_reports_corrupt_frames(self):
+        broken = bytearray(HANDSHAKE_FRAME)
+        broken[5] ^= 0x01
+        reader = FrameReader()
+        frames, corrupt = reader.feed_frames_detailed(
+            bytes(broken) + HANDSHAKE_FRAME)
+        self.assertEqual(frames, [(HANDSHAKE_FRAME, Message(0, HANDSHAKE_DATA))])
+        self.assertEqual(corrupt, [bytes(broken)])
+
 
 class TestParseInfo(unittest.TestCase):
     def test_info(self):

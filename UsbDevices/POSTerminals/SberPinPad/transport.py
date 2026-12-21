@@ -10,6 +10,8 @@ import serial
 
 from .frame import (
     BLOCK_ACKS,
+    MAX_BLOCK_RETRIES,
+    NAK,
     FrameReader,
     Message,
     block_ack,
@@ -109,44 +111,73 @@ class MsbTransport:
 
     def send(self, message: Message, wait_ack: bool = True,
              timeout: float | None = None) -> None:
-        """Send a logical message, splitting it into frame blocks if needed."""
+        """Send a logical message, splitting it into frame blocks if needed.
+
+        A NAK from the pinpad asks us to resend the last block
+        (``tspSendFrameMSB`` in ``upnixmn.out``), so each block may be
+        written more than once.
+        """
         effective_timeout = self.timeout if timeout is None else timeout
         with self._write_lock:
             for type_byte, chunk in split_blocks(message.data):
                 raw = encode(Message(type_byte, chunk))
-                self._trace('tx', raw)
-                self._serial.write(raw)
-                self._serial.flush()
-                if wait_ack:
-                    self._wait_ack(effective_timeout)
+                for attempt in range(MAX_BLOCK_RETRIES + 1):
+                    self._trace('tx', raw)
+                    self._serial.write(raw)
+                    self._serial.flush()
+                    if not wait_ack:
+                        break
+                    if self._wait_ack(effective_timeout) != 'nak':
+                        break
+                    self._trace('nak', bytes([NAK]))
+                else:
+                    raise PinpadProtocolError(
+                        f'pinpad rejected block {type_byte:#04x} '
+                        f'{MAX_BLOCK_RETRIES} times')
 
-    def _wait_ack(self, timeout: float) -> None:
-        # The pinpad acknowledges every block with EOT (0x04), ACK (0x06)
-        # or BEL (0x07) depending on block position; sb_pilot's exact
-        # byte varies, so any of the three is accepted (see frame.py).
+    def _wait_ack(self, timeout: float) -> str | None:
+        """Wait for a block acknowledgement.
+
+        Returns ``None`` for a positive acknowledgement and ``'nak'`` when
+        the pinpad asks for a retransmission.  Other bytes between frames
+        are buffered as possible unsolicited frames.
+        """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             chunk = self._serial.read(1)
             if not chunk:
                 continue
             if chunk[0] in BLOCK_ACKS:
-                return
+                return None
+            if chunk[0] == NAK:
+                return 'nak'
             self._reader.feed(chunk)
         raise PinpadTimeoutError('pinpad did not acknowledge the request')
 
     def receive(self, timeout: float | None = None) -> Message:
-        """Receive a logical message, reassembling frame blocks if needed."""
+        """Receive a logical message, reassembling frame blocks if needed.
+
+        Corrupt frames are acknowledged with a NAK so the pinpad can
+        retransmit them instead of leaving the operation hanging.
+        """
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         blocks: list[bytes] = []
         while time.monotonic() < deadline:
-            for raw, frame in self._reader.feed_frames(self._serial.read(256)):
-                with self._write_lock:
+            frames, corrupt = self._reader.feed_frames_detailed(
+                self._serial.read(256))
+            with self._write_lock:
+                for raw in corrupt:
+                    self._trace('bad-frame', raw)
+                    self._trace('nak', bytes([NAK]))
+                    self._serial.write(bytes([NAK]))
+                    self._serial.flush()
+                for raw, frame in frames:
                     self._serial.write(bytes([block_ack(frame.type)]))
                     self._serial.flush()
-                self._trace('rx', raw)
-                if is_final_block(frame.type):
-                    return Message(0, b''.join(blocks) + frame.data)
-                blocks.append(frame.data)
+                    self._trace('rx', raw)
+                    if is_final_block(frame.type):
+                        return Message(0, b''.join(blocks) + frame.data)
+                    blocks.append(frame.data)
         raise PinpadTimeoutError('pinpad did not send a response')
 
     def close(self) -> None:
