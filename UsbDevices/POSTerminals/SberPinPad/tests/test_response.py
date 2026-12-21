@@ -163,7 +163,7 @@ class TestPay(unittest.TestCase):
         pinpad._transport.receive = receive
         result = pinpad.pay(100)
         self.assertIs(result.status, PaymentStatus.APPROVED)
-        self.assertEqual(observe, [False, True])
+        self.assertEqual(observe, [True, True])
         self.assertFalse(pinpad.is_busy)
 
     def test_is_busy_during_wait_card(self):
@@ -179,7 +179,7 @@ class TestPay(unittest.TestCase):
 
         pinpad._transport.receive = receive
         pinpad.wait_card(100)
-        self.assertEqual(observe, [False, True])
+        self.assertEqual(observe, [True, True])
         self.assertFalse(pinpad.is_busy)
 
     def test_busy_payment_is_rejected(self):
