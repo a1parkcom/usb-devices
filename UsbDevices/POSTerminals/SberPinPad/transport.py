@@ -30,6 +30,12 @@ PINPAD_USB_IDS = frozenset({(0x1234, 0x0101), (0x2FB8, 0x110C)})
 #: Called with ``('tx'|'rx', raw_frame)`` for every frame on the wire.
 TraceFunc = Callable[[str, bytes], None]
 
+#: How long a partially received multi-block message is kept while waiting
+#: for its remaining blocks.  The pinpad sends consecutive blocks with a
+#: few tens of milliseconds between them, but a ``receive(0.2)`` deadline
+#: can expire between two blocks -- the buffer must survive that.
+BLOCK_ASSEMBLY_TIMEOUT = 2.0
+
 
 class PinpadError(Exception):
     """Base error for pinpad communication."""
@@ -104,6 +110,10 @@ class MsbTransport:
         self._serial.reset_input_buffer()
         self._reader = FrameReader()
         self._write_lock = threading.Lock()
+        # Multi-block messages are assembled across receive() calls; a
+        # receive() timeout must not discard already received blocks.
+        self._pending_blocks: list[bytes] = []
+        self._block_deadline: float | None = None
 
     def _trace(self, direction: str, raw: bytes) -> None:
         if self.trace is not None:
@@ -161,8 +171,14 @@ class MsbTransport:
         retransmit them instead of leaving the operation hanging.
         """
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
-        blocks: list[bytes] = []
         while time.monotonic() < deadline:
+            # Drop a half-finished message only after its own deadline,
+            # before any new frames are attached to it.
+            if (self._pending_blocks and self._block_deadline is not None
+                    and time.monotonic() > self._block_deadline):
+                self._trace('block-timeout', bytes([len(self._pending_blocks)]))
+                self._pending_blocks = []
+                self._block_deadline = None
             frames, corrupt = self._reader.feed_frames_detailed(
                 self._serial.read(256))
             with self._write_lock:
@@ -176,9 +192,16 @@ class MsbTransport:
                     self._serial.flush()
                     self._trace('rx', raw)
                     if is_final_block(frame.type):
-                        return Message(0, b''.join(blocks) + frame.data)
-                    blocks.append(frame.data)
+                        data = b''.join(self._pending_blocks) + frame.data
+                        self._pending_blocks = []
+                        self._block_deadline = None
+                        return Message(0, data)
+                    self._pending_blocks.append(frame.data)
+                    self._block_deadline = (
+                        time.monotonic() + BLOCK_ASSEMBLY_TIMEOUT)
         raise PinpadTimeoutError('pinpad did not send a response')
 
     def close(self) -> None:
+        self._pending_blocks = []
+        self._block_deadline = None
         self._serial.close()

@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,6 +15,7 @@ from UsbDevices.POSTerminals.SberPinPad.frame import (
 from UsbDevices.POSTerminals.SberPinPad.transport import (
     MsbTransport,
     PinpadProtocolError,
+    PinpadTimeoutError,
     find_pinpad_ports,
 )
 
@@ -120,6 +122,27 @@ class TestBlocks(unittest.TestCase):
             encode(Message(0x80, b'a' * 10)) + encode(Message(1, b'b' * 5)))
         self.assertEqual(port.receive(timeout=1), Message(0, b'a' * 10 + b'b' * 5))
         self.assertEqual(bytes(port._serial.written), bytes([0x06, ACK]))
+
+    def test_blocks_survive_a_receive_timeout(self):
+        # The pinpad sends the two halves of a MasterCall Write with a
+        # small gap; a receive(0.2) deadline can expire between them.
+        port = self.make(None)
+        port._serial.to_read.extend(encode(Message(0x80, b'a' * 10)))
+        with self.assertRaises(PinpadTimeoutError):
+            port.receive(timeout=0.05)
+        port._serial.to_read.extend(encode(Message(1, b'b' * 5)))
+        self.assertEqual(port.receive(timeout=0.2),
+                         Message(0, b'a' * 10 + b'b' * 5))
+        self.assertEqual(bytes(port._serial.written), bytes([0x06, ACK]))
+
+    def test_stale_partial_blocks_are_dropped(self):
+        port = self.make(None)
+        port._serial.to_read.extend(encode(Message(0x80, b'old')))
+        with self.assertRaises(PinpadTimeoutError):
+            port.receive(timeout=0.05)
+        port._block_deadline = time.monotonic() - 1
+        port._serial.to_read.extend(encode(Message(1, b'new')))
+        self.assertEqual(port.receive(timeout=0.2), Message(0, b'new'))
 
     def test_send_resends_block_after_nak(self):
         seen = []
