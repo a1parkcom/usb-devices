@@ -1,0 +1,201 @@
+"""High level Sberbank pinpad client."""
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+
+from .commands import (
+    PinpadInfo,
+    abort,
+    connect,
+    current_timer,
+    parse_info,
+    payment,
+    screen_text,
+    wait_card,
+)
+from .frame import Message
+from .response import MsbResponse, parse_response
+from .status import PaymentStatus, classify_code
+from .transport import (
+    MsbTransport,
+    PinpadError,
+    PinpadNotFoundError,
+    PinpadProtocolError,
+    PinpadTimeoutError,
+    TraceFunc,
+    find_pinpad_ports,
+)
+
+ABORT_INTERVAL = 0.65
+
+
+@dataclass
+class PaymentResult:
+    """Outcome of an operation.
+
+    ``code`` is the pinpad result code (``-1`` if no answer was parsed),
+    ``text`` a human readable message and ``messages`` the raw answers.
+    """
+
+    status: PaymentStatus
+    code: int = -1
+    text: str = ''
+    messages: list[Message] = field(default_factory=list)
+    response: MsbResponse | None = None
+
+
+class SberPinPad:
+    """Client for Sberbank pinpads speaking the Pilot MSB protocol.
+
+    ``SberPinPad()`` discovers the device by USB id ``1234:0101`` and probes
+    the matching ports with a safe handshake.  ``SberPinPad(port='/dev/ttyACM1')``
+    skips discovery.  Amounts are in kopecks.  ``trace`` is an optional
+    ``(direction, raw_frame)`` callback for every frame on the wire.
+    """
+
+    def __init__(self, port: str | None = None, baudrate: int = 115200,
+                 timeout: float = 10.0, trace: TraceFunc | None = None):
+        self.timeout = timeout
+        self._transport: MsbTransport | None = None
+        self._info: PinpadInfo | None = None
+        self._cancel = threading.Event()
+        self._lock = threading.Lock()
+        self._active = False
+
+        if port is not None:
+            self._transport = MsbTransport(port, baudrate, timeout, trace)
+            return
+
+        ports = find_pinpad_ports()
+        if not ports:
+            raise PinpadNotFoundError('Sberbank pinpad (1234:0101) is not connected')
+        errors = []
+        for candidate in ports:
+            transport = None
+            try:
+                transport = MsbTransport(candidate, baudrate, timeout, trace)
+                info = self._handshake(transport)
+            except (PinpadError, OSError) as exc:
+                errors.append(f'{candidate}: {exc}')
+                if transport is not None:
+                    transport.close()
+                continue
+            self._transport = transport
+            self._info = info
+            break
+        if self._transport is None:
+            raise PinpadNotFoundError(
+                'no pinpad answered the handshake: ' + '; '.join(errors)
+            )
+
+    @property
+    def port(self) -> str:
+        return self._transport.port
+
+    @property
+    def info(self) -> PinpadInfo | None:
+        return self._info
+
+    def _handshake(self, transport: MsbTransport, timer: bytes | None = None) -> PinpadInfo:
+        timer = timer if timer is not None else current_timer()
+        transport.send(connect(timer))
+        info = parse_info(transport.receive(self.timeout))
+        if info.timer != timer:
+            raise PinpadProtocolError(
+                f'pinpad echoed timer {info.timer.hex()} instead of {timer.hex()}'
+            )
+        return info
+
+    def check(self) -> PinpadInfo:
+        """Handshake with the pinpad and return its identification."""
+        transport = self._require_transport()
+        info = self._handshake(transport)
+        self._info = info
+        return info
+
+    def pay(self, amount: int, timeout: float = 120.0) -> PaymentResult:
+        """Start a payment for ``amount`` kopecks and follow the operation."""
+        return self._run_operation(payment(amount), timeout)
+
+    def wait_card(self, amount: int = 0, timeout: float = 120.0) -> PaymentResult:
+        """Wait for a card to be presented (``sb_pilot 53``)."""
+        return self._run_operation(wait_card(amount), timeout)
+
+    def _run_operation(self, message: Message, timeout: float) -> PaymentResult:
+        transport = self._require_transport()
+        with self._lock:
+            self._cancel.clear()
+            self._active = True
+        try:
+            self._handshake(transport)
+            transport.send(message)
+            messages: list[Message] = []
+            deadline = time.monotonic() + timeout
+            last_abort = 0.0
+            aborted = False
+            while time.monotonic() < deadline:
+                if self._cancel.is_set() and time.monotonic() - last_abort >= ABORT_INTERVAL:
+                    transport.send(abort())
+                    last_abort = time.monotonic()
+                    aborted = True
+                try:
+                    raw = transport.receive(0.2)
+                except PinpadTimeoutError:
+                    continue
+                messages.append(raw)
+                try:
+                    response = parse_response(raw)
+                except ValueError:
+                    continue
+                if not response.complete:
+                    # Intermediate TLV message without a result code.
+                    continue
+                # The first answer with a result code is the result of the
+                # operation: sb_pilot finishes as soon as RecvPinpadMMCommand
+                # returns a code (0 means success).
+                status = classify_code(response.code)
+                text = response.message or screen_text(raw.data)
+                return PaymentResult(status=status, code=response.code,
+                                     text=text, messages=messages,
+                                     response=response)
+            status = PaymentStatus.CANCELLED if aborted else PaymentStatus.TIMEOUT
+            text = screen_text(messages[-1].data) if messages else ''
+            return PaymentResult(status=status, messages=messages, text=text)
+        finally:
+            with self._lock:
+                self._active = False
+
+    def cancel(self) -> None:
+        """Request cancellation of a running operation.
+
+        If no operation is running, the abort command is sent immediately.
+        """
+        with self._lock:
+            self._cancel.set()
+            active = self._active
+        if not active:
+            self._require_transport().send(abort())
+
+    def _require_transport(self) -> MsbTransport:
+        if self._transport is None:
+            raise PinpadError('pinpad is closed')
+        return self._transport
+
+    def close(self) -> None:
+        if self._transport is not None:
+            self._transport.close()
+            self._transport = None
+
+    def __enter__(self) -> SberPinPad:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass

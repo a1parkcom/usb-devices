@@ -1,0 +1,276 @@
+import threading
+import unittest
+
+from UsbDevices.POSTerminals.SberPinPad.frame import Message
+from UsbDevices.POSTerminals.SberPinPad.pinpad import SberPinPad
+from UsbDevices.POSTerminals.SberPinPad.response import (
+    ERR_WRONG_REPLY,
+    parse_response,
+    parse_tlv,
+)
+from UsbDevices.POSTerminals.SberPinPad.status import (
+    PaymentStatus,
+    classify_code,
+    describe_code,
+    parse_response_code,
+)
+from UsbDevices.POSTerminals.SberPinPad.transport import PinpadTimeoutError
+
+INFO_TEXT = (
+    b'2.7.156  iY YN 34/17/05 12:00:09 59140 SC552 '
+    b'J0150009588899991601PAX IM20=*=00040027204801500095888'
+)
+
+
+def tlv(tag: int, value: bytes) -> bytes:
+    if tag <= 0xFF:
+        encoded = bytes([tag])
+    else:
+        encoded = tag.to_bytes((tag.bit_length() + 7) // 8, 'big')
+    if len(value) < 0x80:
+        length = bytes([len(value)])
+    else:
+        raw = len(value).to_bytes((len(value).bit_length() + 7) // 8, 'big')
+        length = bytes([0x80 | len(raw)]) + raw
+    return encoded + length + value
+
+
+def answer(content: bytes, type_byte: int = 0) -> Message:
+    """Build the frame payload of an answer: [type][len][timer][0x80][content]."""
+    return Message(0, bytes([type_byte]) + len(content).to_bytes(2, 'little')
+                   + b'\x00\x00\x00\x80' + content)
+
+
+def fixed_content(code: int = 4405, length: int = 0x60) -> bytes:
+    content = bytearray(length)
+    content[0:2] = code.to_bytes(2, 'little')
+    content[2:9] = b'2.7.156'
+    content[0x2F:0x35] = b'013AU3'
+    content[0x55:0x59] = (12345678).to_bytes(4, 'little')
+    return bytes(content)
+
+
+class TestShortAnswers(unittest.TestCase):
+    def test_type_byte_is_the_code(self):
+        # len != 2 and LM[6] != 0: the payload byte itself is the status.
+        response = parse_response(answer(b'', type_byte=0xEE))
+        self.assertEqual(response.code, 0xEE)
+        self.assertEqual(response.kind, 'short')
+
+    def test_two_bytes_with_0e(self):
+        response = parse_response(answer(b'\x35\x11', type_byte=0x0E))
+        self.assertEqual(response.code, 4405)
+
+    def test_two_bytes_with_0e_zero_falls_through(self):
+        response = parse_response(answer(b'\x00\x00', type_byte=0x0E))
+        self.assertEqual(response.code, ERR_WRONG_REPLY)
+
+    def test_six_bytes(self):
+        response = parse_response(answer(b'\x01\x02\x03\x04\x35\x11'))
+        self.assertEqual(response.code, 4405)
+
+    def test_two_bytes_normal_type(self):
+        response = parse_response(answer(b'\x01\x02'))
+        self.assertEqual(response.code, ERR_WRONG_REPLY)
+
+    def test_too_short_message(self):
+        with self.assertRaises(ValueError):
+            parse_response(Message(0, b'\x00'))
+
+
+class TestFixedFormat(unittest.TestCase):
+    def test_code_and_fields(self):
+        response = parse_response(answer(fixed_content(4405)))
+        self.assertEqual(response.code, 4405)
+        self.assertEqual(response.kind, 'fixed')
+        self.assertEqual(response.fields['f_06'], '2.7.156')
+        self.assertEqual(response.fields['f_1f'], '013AU3')
+        self.assertEqual(response.fields['f_38'], 12345678)
+
+    def test_code_is_little_endian(self):
+        response = parse_response(answer(fixed_content(0x1234)))
+        self.assertEqual(response.code, 0x1234)
+
+    def test_success_code(self):
+        response = parse_response(answer(fixed_content(0)))
+        self.assertEqual(response.code, 0)
+        self.assertTrue(response.ok)
+
+    def test_too_short_is_wrong_reply(self):
+        response = parse_response(answer(fixed_content(0, length=0x40)))
+        self.assertEqual(response.code, ERR_WRONG_REPLY)
+
+
+class TestTaggedFormat(unittest.TestCase):
+    def tagged(self, *items) -> int:
+        # A real TLV answer is longer than 6 bytes; otherwise the short
+        # 6-byte branch of RecvPinpadMMCommand wins (as in upnixmn.out).
+        content = (b'\xff\xfe' + b''.join(tlv(tag, value) for tag, value in items)
+                   + tlv(0x9F0D, b'x'))
+        return parse_response(answer(content)).code
+
+    def test_response_code_table(self):
+        cases = {
+            b'00': 0,
+            b'05': 4405,
+            b'51': 4451,
+            b'UN': 0x104C,
+            b'FD': 0x17,
+            b'CE': 0x26,
+            b'1F': 0x16,
+            b'B4': 0x08,
+            b'1A': 0x1130 + 0x1A,
+            b'ZZ': 0x08,
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(self.tagged((0x9B, value)), expected)
+                self.assertEqual(parse_response_code(value), expected)
+
+    def test_one_byte_code_is_ignored(self):
+        self.assertEqual(self.tagged((0x9B, b'5')), 0)
+
+    def test_application_label_wins_when_first(self):
+        self.assertEqual(self.tagged((0xA5, b'123'), (0x9B, b'05')), 123)
+
+    def test_response_code_wins_when_first(self):
+        self.assertEqual(self.tagged((0x9B, b'05'), (0xA5, b'123')), 4405)
+
+    def test_no_tags(self):
+        response = parse_response(answer(b'\xff\xfe'))
+        self.assertEqual(response.code, ERR_WRONG_REPLY)
+
+    def test_no_code_tag_is_incomplete(self):
+        response = parse_response(answer(b'\xff\xfe' + tlv(0x9F0D, b'abc')))
+        self.assertEqual(response.code, 0)
+        self.assertFalse(response.complete)
+
+    def test_tlvs_are_kept(self):
+        response = parse_response(answer(
+            b'\xff\xfe' + tlv(0x9B, b'05') + tlv(0x5F0A, b'\x01\x02\x03\x04')
+        ))
+        self.assertEqual(response.tlvs[0x5F0A], b'\x01\x02\x03\x04')
+        self.assertEqual(response.kind, 'tagged')
+
+
+class TestParseTlv(unittest.TestCase):
+    def test_multi_byte_tag_and_long_length(self):
+        value = b'x' * 0x85
+        data = tlv(0xDF8119, value) + tlv(0x9F0D, b'abc')
+        items = parse_tlv(data)
+        self.assertEqual(items, [(0xDF8119, value), (0x9F0D, b'abc')])
+
+    def test_truncated(self):
+        self.assertEqual(parse_tlv(b'\x9f\x0d\x05ab'), [])
+
+
+class TestClassify(unittest.TestCase):
+    def test_approved(self):
+        self.assertIs(classify_code(0), PaymentStatus.APPROVED)
+
+    def test_cancelled(self):
+        for code in (2000, 4316, 4334, 5015):
+            with self.subTest(code=code):
+                self.assertIs(classify_code(code), PaymentStatus.CANCELLED)
+
+    def test_timeout(self):
+        for code in (2002, 2004):
+            with self.subTest(code=code):
+                self.assertIs(classify_code(code), PaymentStatus.TIMEOUT)
+
+    def test_no_link(self):
+        self.assertIs(classify_code(99), PaymentStatus.NO_LINK)
+
+    def test_intermediate(self):
+        for code in (4352, 4353):
+            with self.subTest(code=code):
+                self.assertIs(classify_code(code), PaymentStatus.INTERMEDIATE)
+
+    def test_declined(self):
+        for code in (4405, 4451, 4455, 4475, 5103, 0x1008, 1234):
+            with self.subTest(code=code):
+                self.assertIs(classify_code(code), PaymentStatus.DECLINED)
+
+    def test_describe(self):
+        self.assertEqual(describe_code(0), 'Успешно')
+        self.assertEqual(describe_code(2000), 'Операция прервана клиентом')
+        self.assertEqual(describe_code(4405), 'Отказано')
+        self.assertEqual(describe_code(4401), 'Отказ хоста/V2R')
+        self.assertEqual(describe_code(5103), 'Карта в стоп-листе')
+        self.assertEqual(describe_code(9999), '')
+
+
+def connect_answer(request: Message) -> Message:
+    timer = request.data[3:6]
+    data = b'\x00\x9a\x00' + timer + b'\x80\x50' + INFO_TEXT + b'\x00'
+    return Message(0, data + b' ' * (161 - len(data)))
+
+
+class FakeTransport:
+    """Serial port stand-in returning queued answers."""
+
+    port = 'fake'
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.sent: list[Message] = []
+
+    def send(self, message, wait_ack=True, timeout=None):
+        self.sent.append(message)
+
+    def receive(self, timeout=None):
+        if not self.responses:
+            raise PinpadTimeoutError('no more answers')
+        item = self.responses.pop(0)
+        return item(self.sent[-1]) if callable(item) else item
+
+    def close(self):
+        pass
+
+
+def make_pinpad(responses) -> SberPinPad:
+    pinpad = SberPinPad.__new__(SberPinPad)
+    pinpad.timeout = 1.0
+    pinpad._transport = FakeTransport(responses)
+    pinpad._info = None
+    pinpad._cancel = threading.Event()
+    pinpad._lock = threading.Lock()
+    pinpad._active = False
+    return pinpad
+
+
+class TestPay(unittest.TestCase):
+    def test_approved(self):
+        pinpad = make_pinpad([connect_answer, answer(fixed_content(0))])
+        result = pinpad.pay(100)
+        self.assertIs(result.status, PaymentStatus.APPROVED)
+        self.assertEqual(result.code, 0)
+
+    def test_declined(self):
+        pinpad = make_pinpad([connect_answer, answer(fixed_content(4405))])
+        result = pinpad.pay(100)
+        self.assertIs(result.status, PaymentStatus.DECLINED)
+        self.assertEqual(result.code, 4405)
+        self.assertEqual(result.text, 'Отказано')
+
+    def test_tagged_success(self):
+        content = b'\xff\xfe' + tlv(0x9B, b'00') + tlv(0x9F0D, b'x')
+        pinpad = make_pinpad([connect_answer, answer(content)])
+        result = pinpad.pay(100)
+        self.assertIs(result.status, PaymentStatus.APPROVED)
+
+    def test_intermediate_message_is_skipped(self):
+        intermediate = answer(b'\xff\xfe' + tlv(0x9F0D, b'abc'))
+        pinpad = make_pinpad([connect_answer, intermediate, answer(fixed_content(0))])
+        result = pinpad.pay(100)
+        self.assertIs(result.status, PaymentStatus.APPROVED)
+        self.assertEqual(len(result.messages), 2)
+
+    def test_timeout(self):
+        pinpad = make_pinpad([connect_answer])
+        result = pinpad.pay(100, timeout=0.1)
+        self.assertIs(result.status, PaymentStatus.TIMEOUT)
+
+
+if __name__ == '__main__':
+    unittest.main()
