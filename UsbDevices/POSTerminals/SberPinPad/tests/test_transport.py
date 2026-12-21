@@ -1,9 +1,14 @@
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from UsbDevices.POSTerminals.SberPinPad import transport as transport_module
 from UsbDevices.POSTerminals.SberPinPad.frame import ACK, Message, encode
-from UsbDevices.POSTerminals.SberPinPad.transport import MsbTransport
+from UsbDevices.POSTerminals.SberPinPad.transport import (
+    MsbTransport,
+    find_pinpad_ports,
+)
 
 
 class FakeSerial:
@@ -71,6 +76,55 @@ class TestTrace(unittest.TestCase):
         port._serial.to_read.extend(bytes([ACK]))
         port.send(Message(0, b''))
         self.assertIsNone(port.trace)
+
+
+class TestFindPinpadPorts(unittest.TestCase):
+    def make_sysfs(self, root: Path, entries) -> Path:
+        """Fake /sys/class/tty tree: entries = [(tty_name, vid, pid)]."""
+        tty_root = root / 'sys' / 'class' / 'tty'
+        tty_root.mkdir(parents=True)
+        devices = {}
+        for index, (name, vid, pid) in enumerate(entries):
+            key = (vid, pid)
+            if key not in devices:
+                # Real sysfs: tty device -> USB interface dir, idVendor lives
+                # in the parent USB device dir.
+                usb_device = root / 'sys' / 'devices' / f'3-{index}'
+                usb_device.mkdir(parents=True)
+                (usb_device / 'idVendor').write_text(f'{vid:04x}\n')
+                (usb_device / 'idProduct').write_text(f'{pid:04x}\n')
+                interface = usb_device / f'3-{index}:1.0'
+                interface.mkdir()
+                devices[key] = interface
+            entry = tty_root / name
+            entry.mkdir()
+            (entry / 'device').symlink_to(devices[key], target_is_directory=True)
+        return tty_root
+
+    def test_default_ids_match_both_variants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tty_root = self.make_sysfs(Path(tmp), [
+                ('ttyACM0', 0x2FB8, 0x110C),   # IM20, new USB id
+                ('ttyACM1', 0x2FB8, 0x110C),
+                ('ttyUSB0', 0x1234, 0x0101),   # IM20, legacy USB id
+                ('ttyACM2', 0x0403, 0x6001),   # unrelated serial adapter
+            ])
+            self.assertEqual(find_pinpad_ports(tty_root=tty_root),
+                             ['/dev/ttyACM0', '/dev/ttyACM1', '/dev/ttyUSB0'])
+
+    def test_explicit_vid_pid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tty_root = self.make_sysfs(Path(tmp), [
+                ('ttyACM0', 0x2FB8, 0x110C),
+                ('ttyACM1', 0x1234, 0x0101),
+            ])
+            self.assertEqual(
+                find_pinpad_ports(0x1234, 0x0101, tty_root=tty_root),
+                ['/dev/ttyACM1'],
+            )
+
+    def test_missing_tty_root(self):
+        self.assertEqual(find_pinpad_ports(tty_root=Path('/nonexistent')), [])
 
 
 if __name__ == '__main__':

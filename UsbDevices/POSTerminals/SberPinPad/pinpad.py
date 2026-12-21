@@ -49,8 +49,9 @@ class PaymentResult:
 class SberPinPad:
     """Client for Sberbank pinpads speaking the Pilot MSB protocol.
 
-    ``SberPinPad()`` discovers the device by USB id ``1234:0101`` and probes
-    the matching ports with a safe handshake.  ``SberPinPad(port='/dev/ttyACM1')``
+    ``SberPinPad()`` discovers the device by USB id (``1234:0101`` or
+    ``2fb8:110c``) and probes the matching ports with a safe handshake.
+    ``SberPinPad(port='/dev/ttyACM1')``
     skips discovery.  Amounts are in kopecks.  ``trace`` is an optional
     ``(direction, raw_frame)`` callback for every frame on the wire.
     """
@@ -70,7 +71,7 @@ class SberPinPad:
 
         ports = find_pinpad_ports()
         if not ports:
-            raise PinpadNotFoundError('Sberbank pinpad (1234:0101) is not connected')
+            raise PinpadNotFoundError('Sberbank pinpad (1234:0101/2fb8:110c) is not connected')
         errors = []
         for candidate in ports:
             transport = None

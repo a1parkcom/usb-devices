@@ -13,6 +13,10 @@ from .frame import ACK, FrameReader, Message, encode
 USB_VID = 0x1234
 USB_PID = 0x0101
 
+#: USB ids of Sberbank pinpads speaking Pilot MSB.  The same IM20 hardware
+#: enumerates as ``1234:0101`` or ``2fb8:110c`` depending on firmware/mode.
+PINPAD_USB_IDS = frozenset({(0x1234, 0x0101), (0x2FB8, 0x110C)})
+
 #: Called with ``('tx'|'rx', raw_frame)`` for every frame on the wire.
 TraceFunc = Callable[[str, bytes], None]
 
@@ -33,24 +37,34 @@ class PinpadProtocolError(PinpadError):
     """The pinpad answered with an unexpected message."""
 
 
-def find_pinpad_ports(vid: int = USB_VID, pid: int = USB_PID) -> list[str]:
-    """Return tty devices belonging to the given USB vendor/product id.
+def find_pinpad_ports(vid: int | None = None, pid: int | None = None,
+                      usb_ids=None, tty_root=None) -> list[str]:
+    """Return tty devices belonging to Sberbank pinpads.
 
-    Both ``ttyACM*`` (CDC ACM) and ``ttyUSB*`` (vendor serial) are supported;
-    the IM20 exposes two CDC ACM interfaces, so more than one port may match
-    the same device.
+    By default every id in :data:`PINPAD_USB_IDS` matches; pass ``vid``/``pid``
+    or ``usb_ids`` to look for a specific device instead.  Both ``ttyACM*``
+    (CDC ACM) and ``ttyUSB*`` (vendor serial) are supported; the IM20 exposes
+    two CDC ACM interfaces, so more than one port may match the same device.
+    ``tty_root`` exists for tests (fake sysfs tree).
     """
+    if usb_ids is not None:
+        ids = frozenset(usb_ids)
+    elif vid is not None and pid is not None:
+        ids = frozenset({(vid, pid)})
+    else:
+        ids = PINPAD_USB_IDS
     ports: list[str] = []
-    tty_root = Path('/sys/class/tty')
-    if not tty_root.is_dir():
+    root = Path(tty_root) if tty_root is not None else Path('/sys/class/tty')
+    if not root.is_dir():
         return ports
-    for entry in tty_root.iterdir():
+    for entry in root.iterdir():
         if not entry.name.startswith(('ttyACM', 'ttyUSB')):
             continue
         device = entry / 'device'
         if not device.exists():
             continue
-        for parent in device.resolve().parents:
+        resolved = device.resolve()
+        for parent in (resolved, *resolved.parents):
             vendor_file = parent / 'idVendor'
             if not vendor_file.exists():
                 continue
@@ -59,7 +73,7 @@ def find_pinpad_ports(vid: int = USB_VID, pid: int = USB_PID) -> list[str]:
                 product = int((parent / 'idProduct').read_text().strip(), 16)
             except (OSError, ValueError):
                 break
-            if vendor == vid and product == pid:
+            if (vendor, product) in ids:
                 ports.append('/dev/' + entry.name)
             break
     ports.sort()

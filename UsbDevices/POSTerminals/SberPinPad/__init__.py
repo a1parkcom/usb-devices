@@ -18,6 +18,7 @@ from .status import (
     parse_response_code,
 )
 from .transport import (
+    PINPAD_USB_IDS,
     PinpadError,
     PinpadNotFoundError,
     PinpadProtocolError,
@@ -32,6 +33,7 @@ __all__ = [
     'FrameFormatError',
     'Message',
     'MsbResponse',
+    'PINPAD_USB_IDS',
     'crc16',
     'decode',
     'encode',

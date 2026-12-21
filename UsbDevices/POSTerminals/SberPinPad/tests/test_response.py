@@ -78,6 +78,29 @@ class TestShortAnswers(unittest.TestCase):
             parse_response(Message(0, b'\x00'))
 
 
+# Live frame right after the payment command (PAX IM20, 2fb8:110c):
+# data = a0 11 00 01 00 00 00 <17 content bytes>.  It is an asynchronous
+# screen notification (cmp al,0xa0 in tspRunPilotCommandMsb), not a result.
+SCREEN_NOTIFICATION_DATA = bytes.fromhex(
+    'a0 11 00 01 00 00 00 01 19 00 0c 00 09 00 c2 36 0e 59 bc 02 20 4e 00 00'
+)
+
+
+class TestNotifications(unittest.TestCase):
+    def test_screen_notification_is_not_a_result(self):
+        response = parse_response(Message(0, SCREEN_NOTIFICATION_DATA))
+        self.assertEqual(response.code, 0xA0)
+        self.assertEqual(response.kind, 'notification')
+        self.assertFalse(response.complete)
+        self.assertEqual(response.fields['content'], SCREEN_NOTIFICATION_DATA[7:])
+
+    def test_screen_form_is_not_a_result(self):
+        response = parse_response(answer(b'\x01\x02\x03', type_byte=0xC0))
+        self.assertEqual(response.code, 0xC0)
+        self.assertEqual(response.kind, 'notification')
+        self.assertFalse(response.complete)
+
+
 class TestFixedFormat(unittest.TestCase):
     def test_code_and_fields(self):
         response = parse_response(answer(fixed_content(4405)))
@@ -265,6 +288,22 @@ class TestPay(unittest.TestCase):
         result = pinpad.pay(100)
         self.assertIs(result.status, PaymentStatus.APPROVED)
         self.assertEqual(len(result.messages), 2)
+
+    def test_screen_notification_then_approved(self):
+        notification = Message(0, SCREEN_NOTIFICATION_DATA)
+        pinpad = make_pinpad([connect_answer, notification, answer(fixed_content(0))])
+        result = pinpad.pay(100)
+        self.assertIs(result.status, PaymentStatus.APPROVED)
+        self.assertEqual(result.code, 0)
+        self.assertEqual(len(result.messages), 2)
+
+    def test_screen_notification_then_cancelled(self):
+        notification = Message(0, SCREEN_NOTIFICATION_DATA)
+        pinpad = make_pinpad([connect_answer, notification,
+                              answer(fixed_content(2000))])
+        result = pinpad.pay(100)
+        self.assertIs(result.status, PaymentStatus.CANCELLED)
+        self.assertEqual(result.code, 2000)
 
     def test_timeout(self):
         pinpad = make_pinpad([connect_answer])

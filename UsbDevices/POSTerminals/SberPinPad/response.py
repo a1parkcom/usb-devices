@@ -6,6 +6,9 @@ Reconstructed from the Sberbank ``upnixmn.out`` binary:
   (``length`` is the size of ``content``);
 * ``RecvPinpadMMCommand`` decides whether the answer is a short status or a
   full message;
+* asynchronous screen notifications (first payload byte ``0xA0``/``0xC0``) are
+  intercepted by the ``tspRunPilotCommandMsb`` loop before that and are not
+  operation results: the loop handles the screen message and keeps waiting;
 * ``PilotMsbReader::Read`` parses full messages: a fixed format when the
   content does not start with ``FF FE``, BER-TLV otherwise;
 * ``PilotTtkReader::Read`` parses the TLV variant and
@@ -28,18 +31,28 @@ ERR_WRONG_REPLY = 0x1008  # 4104
 #: Minimum length of a fixed format answer (``PilotMsbReader::Read``).
 FIXED_MIN_LENGTH = 0x54
 
+#: Asynchronous screen notification from the pinpad (``cmp al,0xa0`` in
+#: ``tspRunPilotCommandMsb``): the host shows/relays the prompt and keeps
+#: waiting for the operation result -- it is not a result code.
+NOTIFICATION_SCREEN = 0xA0
+#: Asynchronous screen *form* from the pinpad (``cmp al,0xc0``): handled like
+#: ``0xA0`` by the controller loop; the operation continues afterwards.
+NOTIFICATION_SCREEN_FORM = 0xC0
+NOTIFICATION_TYPES = frozenset({NOTIFICATION_SCREEN, NOTIFICATION_SCREEN_FORM})
+
 
 @dataclass
 class MsbResponse:
     """A parsed pinpad answer.
 
     ``complete`` is false when the answer carried no result code at all
-    (a TLV message without tags ``0x9B``/``0xA5``): such an answer is an
-    intermediate message, not the end of the operation.
+    (a TLV message without tags ``0x9B``/``0xA5``) or is an asynchronous
+    screen notification (``kind == 'notification'``, first byte ``0xA0`` /
+    ``0xC0``): such an answer is intermediate, not the end of the operation.
     """
 
     code: int
-    kind: str = 'fixed'  # 'short', 'fixed' or 'tagged'
+    kind: str = 'fixed'  # 'short', 'fixed', 'tagged' or 'notification'
     complete: bool = True
     fields: dict[str, object] = field(default_factory=dict)
     tlvs: dict[int, bytes] = field(default_factory=dict)
@@ -68,6 +81,13 @@ def parse_response(message: Message) -> MsbResponse:
         raise ValueError(
             f'truncated answer: {len(content)} of {length} content bytes'
         )
+
+    # Asynchronous screen notifications are handled by the caller loop in
+    # upnixmn.out and never reach RecvPinpadMMCommand; the operation result
+    # still has to come.  (Observed live: 0xA0 frame right after payment.)
+    if type_byte in NOTIFICATION_TYPES:
+        return MsbResponse(type_byte, 'notification', complete=False,
+                           fields={'content': content})
 
     # Short answers: the first payload byte is the status.
     if length == 2 and type_byte == 0x0E:
