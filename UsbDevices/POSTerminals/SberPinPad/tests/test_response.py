@@ -272,6 +272,22 @@ class TestPay(unittest.TestCase):
         self.assertIs(result.status, PaymentStatus.APPROVED)
         self.assertEqual(result.code, 0)
 
+    def test_timeout_does_not_become_cancelled(self):
+        pinpad = make_pinpad([connect_answer])
+        pinpad.cancel_grace = 0.3
+
+        def receive(timeout=None):
+            request = pinpad._transport.sent[-1]
+            if request.data[:1] == bytes([CMD_ABORT]):
+                return answer(fixed_content(2000), request=request)
+            if request.data[:1] == b'\x50':
+                return connect_answer(request)
+            raise PinpadTimeoutError('bank is silent')
+
+        pinpad._transport.receive = receive
+        result = pinpad.pay(100, timeout=0.1)
+        self.assertIs(result.status, PaymentStatus.TIMEOUT)
+
     def test_approved(self):
         pinpad = make_pinpad([connect_answer, answer(fixed_content(0))])
         result = pinpad.pay(100)
