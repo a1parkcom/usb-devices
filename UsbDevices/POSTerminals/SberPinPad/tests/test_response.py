@@ -1,4 +1,5 @@
 import threading
+import time
 import unittest
 
 from UsbDevices.POSTerminals.SberPinPad.frame import Message
@@ -414,6 +415,38 @@ class TestPay(unittest.TestCase):
         pinpad = make_pinpad([connect_answer])
         result = pinpad.pay(100, timeout=0.1)
         self.assertIs(result.status, PaymentStatus.TIMEOUT)
+
+    def test_request_cancel_only_sets_the_flag(self):
+        pinpad = make_pinpad([])
+        self.assertFalse(pinpad._cancel.is_set())
+        pinpad.request_cancel()
+        self.assertTrue(pinpad._cancel.is_set())
+        self.assertEqual(pinpad._transport.sent, [])
+
+    def test_cancel_during_payment_returns_quickly(self):
+        pinpad = make_pinpad([connect_answer])
+        pinpad.cancel_grace = 0.1
+
+        class CancelOnSecondReceive(FakeTransport):
+            def __init__(self, responses, owner):
+                super().__init__(responses)
+                self.owner = owner
+                self.count = 0
+
+            def receive(self, timeout=None):
+                self.count += 1
+                if self.count == 2:
+                    self.owner.request_cancel()
+                    raise PinpadTimeoutError('cancelled by user')
+                return super().receive(timeout)
+
+        pinpad._transport = CancelOnSecondReceive([connect_answer], pinpad)
+        started = time.monotonic()
+        result = pinpad.pay(100, timeout=30)
+        self.assertIs(result.status, PaymentStatus.CANCELLED)
+        self.assertLess(time.monotonic() - started, 2.0)
+        aborts = [m for m in pinpad._transport.sent if m.data[:1] == b'\x5b']
+        self.assertTrue(aborts)
 
     def test_timeout_sends_abort_before_closing(self):
         pinpad = make_pinpad([connect_answer])

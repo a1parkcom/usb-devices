@@ -33,6 +33,11 @@ from .transport import (
 
 ABORT_INTERVAL = 0.65
 
+#: How long to keep sending abort() after the user asks for cancellation.
+#: The pinpad normally answers with code 2000 within a few hundred ms; do
+#: not wait for the whole operation timeout if it stays silent.
+CANCEL_GRACE = 5.0
+
 #: How many abort frames to send when the operation timeout expires, and
 #: how long to wait for the pinpad's final answer after each one.  Without
 #: this the host closes the port while the pinpad is still in the middle of
@@ -89,6 +94,7 @@ class SberPinPad:
                  mastercall_handler: MasterCallHandler | None = None,
                  lan_proxy: bool = True):
         self.timeout = timeout
+        self.cancel_grace = CANCEL_GRACE
         self._transport: MsbTransport | None = None
         self._info: PinpadInfo | None = None
         self._cancel = threading.Event()
@@ -190,11 +196,20 @@ class SberPinPad:
             deadline = time.monotonic() + timeout
             last_abort = 0.0
             aborted = False
+            cancel_started = 0.0
             while time.monotonic() < deadline:
-                if self._cancel.is_set() and time.monotonic() - last_abort >= ABORT_INTERVAL:
-                    transport.send(abort())
-                    last_abort = time.monotonic()
-                    aborted = True
+                now = time.monotonic()
+                if self._cancel.is_set():
+                    if not cancel_started:
+                        cancel_started = now
+                    if now - last_abort >= ABORT_INTERVAL:
+                        transport.send(abort())
+                        last_abort = now
+                        aborted = True
+                    # Give the pinpad a short, bounded time to acknowledge
+                    # the abort instead of waiting for the full timeout.
+                    if now - cancel_started >= self.cancel_grace:
+                        break
                 # Unsolicited 0xA8 notifications for asynchronous LAN reads
                 # (CommsReadNotifyHandler in sb_pilot): the pinpad then
                 # issues a Read to fetch the announced bytes.
@@ -226,16 +241,19 @@ class SberPinPad:
                 # returns a code (0 means success).
                 return self._result_from_response(
                     response, raw, messages, request_id)
-            # The deadline expired.  Ask the pinpad to abort and give it a
-            # short grace period to finish the exchange before closing the
-            # port; otherwise its screen stays on "подождите".
-            grace = self._graceful_finish(transport)
+            # The deadline expired (or the user asked for cancellation).
+            # If we already sent abort() for a cancellation, do not spend
+            # extra time on the timeout grace path.
+            grace = None
+            if not cancel_started:
+                grace = self._graceful_finish(transport)
             if grace is not None:
                 raw, response = grace
                 messages.append(raw)
                 return self._result_from_response(
                     response, raw, messages, request_id)
-            status = PaymentStatus.CANCELLED if aborted else PaymentStatus.TIMEOUT
+            status = (PaymentStatus.CANCELLED
+                      if aborted or cancel_started else PaymentStatus.TIMEOUT)
             text = ''
             if messages:
                 try:
@@ -322,16 +340,27 @@ class SberPinPad:
         except (PinpadError, OSError):
             pass
 
+    def request_cancel(self) -> None:
+        """Set the cancellation flag without performing any I/O.
+
+        Safe to call from a signal handler or a background thread: the
+        operation loop picks the flag up and sends ``abort()`` itself.
+        """
+        self._cancel.set()
+
     def cancel(self) -> None:
         """Request cancellation of a running operation.
 
         If no operation is running, the abort command is sent immediately.
         """
+        self.request_cancel()
         with self._lock:
-            self._cancel.set()
             active = self._active
         if not active:
-            self._require_transport().send(abort())
+            try:
+                self._require_transport().send(abort())
+            except (PinpadError, OSError):
+                pass
 
     def _require_transport(self) -> MsbTransport:
         if self._transport is None:
