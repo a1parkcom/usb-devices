@@ -258,9 +258,12 @@ class SberPinPad:
             final = self._abort_until_answer(transport, expected_timer)
             if final is not None:
                 raw, response = final
-                messages.append(raw)
-                return self._result_from_response(
-                    response, raw, messages, request_id)
+                # An abort answer (2000) is our own cleanup, not the result
+                # of a timed-out operation.  A late real result is accepted.
+                if cancel_started or response.code != 2000:
+                    messages.append(raw)
+                    return self._result_from_response(
+                        response, raw, messages, request_id)
             status = (PaymentStatus.CANCELLED if cancel_started
                       else PaymentStatus.TIMEOUT)
             text = ''
