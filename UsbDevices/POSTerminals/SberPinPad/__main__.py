@@ -3,14 +3,28 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 
 from .commands import parse_request_id
+from .mastercall import MasterCallHandler
 from .pinpad import SberPinPad
 
 
 def _trace_printer(direction: str, raw: bytes) -> None:
     """Print a frame as hex to stderr (``--trace``)."""
     print(f'{direction} {raw.hex(" ")}', file=sys.stderr, flush=True)
+
+
+def make_trace_printer():
+    """Return a trace callback with millisecond timestamps since start."""
+    start = time.monotonic()
+
+    def printer(direction: str, raw: bytes) -> None:
+        elapsed = int((time.monotonic() - start) * 1000)
+        print(f'[{elapsed:8d} ms] {direction} {raw.hex(" ")}',
+              file=sys.stderr, flush=True)
+
+    return printer
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,6 +38,18 @@ def main(argv: list[str] | None = None) -> int:
                         help='do not answer pinpad MasterCall LAN requests '
                              '(no TCP connection to the bank host); the '
                              'operation will stall on the first MasterCall')
+    parser.add_argument('--master-open-variant', choices=('sb_pilot', 'java'),
+                        default='sb_pilot',
+                        help='body format of the MasterCall Open answer '
+                             '(default: sb_pilot)')
+    parser.add_argument('--master-open-status', type=lambda v: int(v, 0),
+                        default=3, metavar='N',
+                        help='status byte of the MasterCall Open answer '
+                             '(default: 3 = connected)')
+    parser.add_argument('--master-open-hs', type=lambda v: int(v, 0),
+                        default=0, metavar='N',
+                        help='high-speed flag of the MasterCall Open answer '
+                             '(default: 0 = not high-speed)')
     subparsers = parser.add_subparsers(dest='command', required=True)
     subparsers.add_parser('check', help='handshake and print pinpad info')
     pay_parser = subparsers.add_parser('pay', help='payment')
@@ -45,8 +71,14 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             parser.error(f'invalid --request-id: {exc}')
 
+    handler = None
+    if not args.no_lan_proxy:
+        handler = MasterCallHandler(open_variant=args.master_open_variant,
+                                    open_status=args.master_open_status,
+                                    hs_flag=args.master_open_hs)
     pinpad = SberPinPad(port=args.port,
-                        trace=_trace_printer if args.trace else None,
+                        trace=make_trace_printer() if args.trace else None,
+                        mastercall_handler=handler,
                         lan_proxy=not args.no_lan_proxy)
     try:
         if args.command == 'check':

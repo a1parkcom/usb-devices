@@ -338,7 +338,7 @@ class TestPay(unittest.TestCase):
                    if m.data[:1] == b'\x00' and m.data[7:8] == b'\x01']
         self.assertEqual(len(replies), 1)
         self.assertEqual(replies[0].data.hex(' '),
-                         '00 07 00 01 00 00 80 01 19 00 02 00 02 04')
+                         '00 07 00 01 00 00 80 01 19 00 02 00 03 00')
 
     def test_screen_notification_then_cancelled(self):
         notification = Message(0, SCREEN_NOTIFICATION_DATA)

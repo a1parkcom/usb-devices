@@ -79,12 +79,26 @@ class TestLanOpen(unittest.TestCase):
                          bytes.fromhex('09 00 c2 36 0e 59 bc 02 20 4e 00 00'))
 
     def test_open_sb_pilot_variant(self):
+        # Connected (status 3) and not high-speed (hs 0): what sb_pilot
+        # computes for a serial/USB CDC link.
         handler, created = self.make_handler()
         reply = handler.handle(parse_response(Message(0, OPEN_DATA)))
         self.assertEqual(reply.data.hex(' '),
-                         '00 07 00 04 00 00 80 01 19 00 02 00 02 04')
+                         '00 07 00 04 00 00 80 01 19 00 02 00 03 00')
         self.assertEqual(created[0][0], ('194.54.14.89', 700))
         self.assertEqual(created[0][1], 20.0)
+
+    def test_open_status_and_hs_are_configurable(self):
+        handler, _ = self.make_handler()
+        handler = MasterCallHandler(socket_factory=handler._factory,
+                                    open_status=2, hs_flag=4)
+        reply = handler.handle(parse_response(Message(0, OPEN_DATA)))
+        self.assertEqual(reply.data.hex(' '),
+                         '00 07 00 04 00 00 80 01 19 00 02 00 02 04')
+
+    def test_open_status_out_of_range_rejected(self):
+        with self.assertRaises(ValueError):
+            MasterCallHandler(open_status=0x100)
 
     def test_open_java_variant(self):
         handler, created = self.make_handler()
@@ -120,7 +134,7 @@ class TestLanSequence(unittest.TestCase):
 
         handler = MasterCallHandler(socket_factory=factory)
         reply = handler.handle(mastercall(1, 0x19, open_payload(), msg_id=4))
-        self.assertEqual(reply.data[7:], bytes.fromhex('01 19 00 02 00 02 04'))
+        self.assertEqual(reply.data[7:], bytes.fromhex('01 19 00 02 00 03 00'))
 
         reply = handler.handle(mastercall(3, 0x19, b'ABC', msg_id=5))
         self.assertEqual(reply.data.hex(' '),

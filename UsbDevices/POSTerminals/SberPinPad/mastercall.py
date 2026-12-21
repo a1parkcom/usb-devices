@@ -56,10 +56,17 @@ RESPONSE_ERROR_CONNECTION = 0x63
 #: Frame type byte when the channel was never opened (``0x0d``).
 RESPONSE_ERROR_NO_DEVICE = 0x0D
 
-#: ``StubLanInterface::GetStatus`` value for a connected socket.
-STATUS_CONNECTED = 2
-#: Byte written by ``MasterCallComms`` for a non-high-speed connection.
-HS_FLAG_NOT_HIGH_SPEED = 4
+#: ``StubLanInterface::GetStatus`` values: ``2`` while the connection is
+#: still being established (the pinpad then waits for an asynchronous
+#: notification), ``3`` once it is connected (``TSocketConnection::GetState``
+#: returns 3 after a successful connect).
+STATUS_CONNECTING = 2
+STATUS_CONNECTED = 3
+#: Byte written by ``MasterCallComms`` (``and eax,4`` after
+#: ``drvIsHighSpeedConnection``): ``4`` only for a high-speed connection,
+#: ``0`` for a serial/USB CDC link like ours.
+HS_FLAG_HIGH_SPEED = 4
+HS_FLAG_NOT_HIGH_SPEED = 0
 
 #: ``UposRunScreenResult.Continue`` (0x2009 little-endian).
 RUN_SCREEN_CONTINUE = bytes.fromhex('09 20 00 00')
@@ -86,21 +93,28 @@ class MasterCallHandler:
 
     LAN channels keep one TCP socket per device code (the pinpad may open
     several).  ``open_variant='sb_pilot'`` builds the 7-byte Open answer of
-    ``MasterCallComms``; ``'java'`` builds the 5-byte answer of the UPOS
-    sample -- both are accepted by the pinpad firmware in principle, the
-    variant exists so the live behaviour can be switched without code
-    changes if the pinpad repeats ``Open``.
+    ``MasterCallComms`` (``[01][dev][echo][02 00][status][hs]``); ``'java'``
+    builds the 5-byte answer of the UPOS sample.  ``open_status`` and
+    ``hs_flag`` default to the values ``sb_pilot`` produces for a connected,
+    non-high-speed socket (``3`` and ``0``); they are configurable so the
+    live behaviour can be switched without code changes if the pinpad
+    repeats ``Open``.
     """
 
     def __init__(self, socket_factory: SocketFactory | None = None,
                  open_variant: str = 'sb_pilot',
+                 open_status: int = STATUS_CONNECTED,
                  hs_flag: int = HS_FLAG_NOT_HIGH_SPEED,
                  default_timeout_ms: int = DEFAULT_TIMEOUT_MS):
         if open_variant not in ('sb_pilot', 'java'):
             raise ValueError(
                 f"open_variant must be 'sb_pilot' or 'java': {open_variant!r}")
+        for name, value in (('open_status', open_status), ('hs_flag', hs_flag)):
+            if not 0 <= value <= 0xFF:
+                raise ValueError(f'{name} must be one byte: {value!r}')
         self._factory = socket_factory or socket.create_connection
         self.open_variant = open_variant
+        self.open_status = open_status
         self.hs_flag = hs_flag
         self.default_timeout_ms = default_timeout_ms
         self._sockets: dict[int, socket.socket] = {}
@@ -181,7 +195,7 @@ class MasterCallHandler:
         if self.open_variant == 'java':
             body = head + b'\x00\x00'
         else:
-            body = head + b'\x02\x00' + bytes([STATUS_CONNECTED, self.hs_flag])
+            body = head + b'\x02\x00' + bytes([self.open_status, self.hs_flag])
         return self._answer(response, body)
 
     def _lan_read(self, response: MsbResponse, device: int, fields) -> Message:
