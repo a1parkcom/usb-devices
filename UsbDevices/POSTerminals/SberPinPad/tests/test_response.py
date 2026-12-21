@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from unittest import mock
 
 from UsbDevices.POSTerminals.SberPinPad.commands import (
     CMD_ABORT,
@@ -13,7 +14,12 @@ from UsbDevices.POSTerminals.SberPinPad.frame import (
 )
 from UsbDevices.POSTerminals.SberPinPad.mastercall import DEVICE_LAN, INSTR_OPEN
 from UsbDevices.POSTerminals.SberPinPad.pinpad import SberPinPad
-from UsbDevices.POSTerminals.SberPinPad.transport import PinpadBusyError
+from UsbDevices.POSTerminals.SberPinPad import transport as transport_module
+from UsbDevices.POSTerminals.SberPinPad.tests.test_transport import FakeSerial
+from UsbDevices.POSTerminals.SberPinPad.transport import (
+    MsbTransport,
+    PinpadBusyError,
+)
 from UsbDevices.POSTerminals.SberPinPad.response import (
     ERR_WRONG_REPLY,
     MASTER_CALL,
@@ -78,6 +84,7 @@ class FakeTransport:
     """Serial port stand-in returning queued answers."""
 
     port = 'fake'
+    is_open = True
 
     def __init__(self, responses):
         self.responses = list(responses)
@@ -251,6 +258,38 @@ class TestPay(unittest.TestCase):
         aborts = [m for m in pinpad._transport.sent
                   if m.data[:1] == bytes([CMD_ABORT])]
         self.assertGreater(len(aborts), 1)
+
+    def test_reset_survives_termios_error(self):
+        import termios
+
+        from UsbDevices.POSTerminals.SberPinPad.transport import MsbTransport
+
+        class BrokenSerial(FakeSerial):
+            def reset_input_buffer(self):
+                raise termios.error(5, 'Input/output error')
+
+        transport = MsbTransport.__new__(MsbTransport)
+        transport._pending_blocks = [b'x']
+        transport._block_deadline = 1.0
+        transport._reader = object()
+        transport._serial = BrokenSerial()
+        transport.reset()
+        self.assertEqual(transport._pending_blocks, [])
+        self.assertIsNone(transport._block_deadline)
+
+    def test_dead_port_is_reopened(self):
+        pinpad = make_pinpad([])
+        pinpad._port = '/dev/fake'
+        pinpad._baudrate = 115200
+        pinpad._trace = None
+        pinpad._transport.is_open = False
+        closed = []
+        pinpad._transport.close = lambda: closed.append(True)
+        with mock.patch.object(transport_module.serial, 'Serial', FakeSerial):
+            transport = pinpad._require_transport()
+        self.assertTrue(closed)
+        self.assertIsInstance(transport, MsbTransport)
+        self.assertTrue(transport.is_open)
 
     def test_stale_answer_is_ignored(self):
         pinpad = make_pinpad([])

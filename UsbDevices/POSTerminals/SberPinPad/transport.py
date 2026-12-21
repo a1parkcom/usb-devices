@@ -1,6 +1,7 @@
 """Serial transport and USB discovery for Sberbank pinpads."""
 from __future__ import annotations
 
+import termios
 import threading
 import time
 from collections.abc import Callable
@@ -196,8 +197,13 @@ class MsbTransport:
         self._reader = FrameReader()
         try:
             self._serial.reset_input_buffer()
-        except (OSError, ValueError):
+        except (OSError, ValueError, termios.error, serial.SerialException):
             pass
+
+    @property
+    def is_open(self) -> bool:
+        """False once the USB CDC port has been disconnected."""
+        return bool(getattr(self._serial, 'is_open', True))
 
     def close(self) -> None:
         self._pending_blocks = []

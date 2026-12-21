@@ -88,6 +88,9 @@ class SberPinPad:
                  timeout: float = 10.0, trace: TraceFunc | None = None):
         self.timeout = timeout
         self.cancel_grace = CANCEL_GRACE
+        self._port = port
+        self._baudrate = baudrate
+        self._trace = trace
         self._transport: MsbTransport | None = None
         self._info: PinpadInfo | None = None
         self._cancel = threading.Event()
@@ -386,6 +389,11 @@ class SberPinPad:
     def _require_transport(self) -> MsbTransport:
         if self._transport is None:
             raise PinpadError('pinpad is closed')
+        if not self._transport.is_open:
+            logger.warning('Pinpad port is gone, reopening %s', self._port)
+            self._transport.close()
+            self._transport = MsbTransport(
+                self._port, self._baudrate, self.timeout, self._trace)
         return self._transport
 
     def close(self) -> None:
