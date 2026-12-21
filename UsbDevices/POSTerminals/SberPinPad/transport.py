@@ -54,6 +54,10 @@ class PinpadProtocolError(PinpadError):
     """The pinpad answered with an unexpected message."""
 
 
+class PinpadBusyError(PinpadError):
+    """Another operation is already running on this pinpad."""
+
+
 def find_pinpad_ports(vid: int | None = None, pid: int | None = None,
                       usb_ids=None, tty_root=None) -> list[str]:
     """Return tty devices belonging to Sberbank pinpads.
@@ -184,6 +188,16 @@ class MsbTransport:
                     self._block_deadline = (
                         time.monotonic() + BLOCK_ASSEMBLY_TIMEOUT)
         raise PinpadTimeoutError('pinpad did not send a response')
+
+    def reset(self) -> None:
+        """Drop half-finished frames and bytes left from a failed operation."""
+        self._pending_blocks = []
+        self._block_deadline = None
+        self._reader = FrameReader()
+        try:
+            self._serial.reset_input_buffer()
+        except (OSError, ValueError):
+            pass
 
     def close(self) -> None:
         self._pending_blocks = []

@@ -13,6 +13,7 @@ from UsbDevices.POSTerminals.SberPinPad.frame import (
 )
 from UsbDevices.POSTerminals.SberPinPad.mastercall import DEVICE_LAN, INSTR_OPEN
 from UsbDevices.POSTerminals.SberPinPad.pinpad import SberPinPad
+from UsbDevices.POSTerminals.SberPinPad.transport import PinpadBusyError
 from UsbDevices.POSTerminals.SberPinPad.response import (
     ERR_WRONG_REPLY,
     MASTER_CALL,
@@ -93,6 +94,9 @@ class FakeTransport:
     def close(self):
         pass
 
+    def reset(self):
+        pass
+
 
 def make_pinpad(responses) -> SberPinPad:
     from UsbDevices.POSTerminals.SberPinPad.mastercall import MasterCallHandler
@@ -106,7 +110,9 @@ def make_pinpad(responses) -> SberPinPad:
     pinpad._info = None
     pinpad._cancel = threading.Event()
     pinpad._lock = threading.Lock()
+    pinpad._operation_lock = threading.Lock()
     pinpad._active = False
+    pinpad._used_request_ids = set()
     pinpad._mastercall = MasterCallHandler(socket_factory=no_network)
     return pinpad
 
@@ -174,6 +180,38 @@ class TestPay(unittest.TestCase):
         pinpad._transport.receive = receive
         pinpad.wait_card(100)
         self.assertEqual(observe, [False, True])
+        self.assertFalse(pinpad.is_busy)
+
+    def test_busy_payment_is_rejected(self):
+        pinpad = make_pinpad([])
+        pinpad._active = True
+        with self.assertRaises(PinpadBusyError):
+            pinpad.pay(100)
+        self.assertEqual(pinpad._transport.sent, [])
+
+    def test_reused_request_id_gets_a_fresh_one(self):
+        pinpad = make_pinpad([connect_answer, answer(fixed_content(0)),
+                              connect_answer, answer(fixed_content(0))])
+        first = pinpad.pay(100, request_id='11572345')
+        second = pinpad.pay(100, request_id='11572345')
+        self.assertEqual(first.request_id, 0x11572345)
+        self.assertNotEqual(second.request_id, 0x11572345)
+
+    def test_failed_send_aborts_and_cleans_up(self):
+        pinpad = make_pinpad([])
+        cleaned = []
+        pinpad._cleanup = lambda transport: cleaned.append(True)
+
+        class FailingTransport(FakeTransport):
+            def send(self, message, wait_ack=True, timeout=None):
+                if message.data[:1] == bytes([0x6D]):
+                    raise OSError('write failed')
+                super().send(message, wait_ack, timeout)
+
+        pinpad._transport = FailingTransport([connect_answer])
+        with self.assertRaises(OSError):
+            pinpad.pay(100)
+        self.assertEqual(cleaned, [True])
         self.assertFalse(pinpad.is_busy)
 
     def test_approved(self):

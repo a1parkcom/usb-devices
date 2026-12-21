@@ -1,9 +1,12 @@
 """High level Sberbank pinpad client."""
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
 
 from .commands import (
     PinpadInfo,
@@ -23,6 +26,7 @@ from .response import MsbResponse, parse_response
 from .status import PaymentStatus, classify_code
 from .transport import (
     MsbTransport,
+    PinpadBusyError,
     PinpadError,
     PinpadNotFoundError,
     PinpadProtocolError,
@@ -84,7 +88,9 @@ class SberPinPad:
         self._info: PinpadInfo | None = None
         self._cancel = threading.Event()
         self._lock = threading.Lock()
+        self._operation_lock = threading.Lock()
         self._active = False
+        self._used_request_ids: set[int] = set()
         self._mastercall = MasterCallHandler(socket_trace=trace)
 
         if port is not None:
@@ -128,6 +134,7 @@ class SberPinPad:
         return self._info
 
     def _handshake(self, transport: MsbTransport, timer: bytes | None = None) -> PinpadInfo:
+        transport.reset()
         timer = timer if timer is not None else current_timer()
         transport.send(connect(timer))
         info = parse_info(transport.receive(self.timeout))
@@ -139,10 +146,11 @@ class SberPinPad:
 
     def check(self) -> PinpadInfo:
         """Handshake with the pinpad and return its identification."""
-        transport = self._require_transport()
-        info = self._handshake(transport)
-        self._info = info
-        return info
+        with self._operation_lock:
+            transport = self._require_transport()
+            info = self._handshake(transport)
+            self._info = info
+            return info
 
     def pay(self, amount: int, timeout: float = 120.0,
             request_id: int | str | bytes | bytearray | None = None) -> PaymentResult:
@@ -152,19 +160,34 @@ class SberPinPad:
         a fresh one is generated when omitted.  Persist
         ``result.request_id`` to query the operation after a failure.
         """
-        rid = generate_request_id() if request_id is None else parse_request_id(request_id)
+        with self._lock:
+            if self._active:
+                raise PinpadBusyError('another operation is running')
+            rid = generate_request_id() if request_id is None else parse_request_id(request_id)
+            if rid in self._used_request_ids:
+                logger.warning('RequestID %08X was already used, generating a fresh one', rid)
+                rid = generate_request_id()
+            self._used_request_ids.add(rid)
         return self._run_operation(payment(amount, request_id=rid), timeout,
                                    request_id=rid)
 
     def wait_card(self, amount: int = 0, timeout: float = 120.0,
                   request_id: int | str | bytes | bytearray | None = None) -> PaymentResult:
         """Wait for a card to be presented (``sb_pilot 53``)."""
-        rid = None if request_id is None else parse_request_id(request_id)
+        with self._lock:
+            if self._active:
+                raise PinpadBusyError('another operation is running')
+            rid = None if request_id is None else parse_request_id(request_id)
         return self._run_operation(wait_card(amount, request_id=rid), timeout,
                                    request_id=rid)
 
     def _run_operation(self, message: Message, timeout: float,
                        request_id: int | None = None) -> PaymentResult:
+        with self._operation_lock:
+            return self._run_operation_locked(message, timeout, request_id)
+
+    def _run_operation_locked(self, message: Message, timeout: float,
+                              request_id: int | None) -> PaymentResult:
         transport = self._require_transport()
         with self._lock:
             self._cancel.clear()
@@ -233,18 +256,38 @@ class SberPinPad:
                     text = screen_text(messages[-1].data)
             return PaymentResult(status=status, messages=messages, text=text,
                                  request_id=request_id)
+        except (PinpadError, OSError) as exc:
+            logger.warning('Pinpad operation failed, aborting: %s', exc)
+            self._cleanup(transport)
+            raise
         finally:
             with self._lock:
                 self._active = False
+            transport.reset()
+
+    def _cleanup(self, transport: MsbTransport) -> None:
+        """Best-effort abort and release of LAN channels after a failure."""
+        try:
+            transport.send(abort())
+        except (PinpadError, OSError):
+            pass
+        handler = self._mastercall
+        if handler is not None:
+            try:
+                handler.close()
+            except Exception:
+                pass
+        transport.reset()
 
     @staticmethod
     def _result_from_response(response: MsbResponse, raw: Message,
                               messages: list[Message],
                               request_id: int | None) -> PaymentResult:
         status = classify_code(response.code)
-        # Tagged answers are binary TLV; screen_text() would produce garbage.
+        # Tagged and fixed answers are binary; screen_text() would produce
+        # garbage.  Only short answers carry printable screen text.
         text = response.message
-        if not text and response.kind != 'tagged':
+        if not text and response.kind == 'short':
             text = screen_text(raw.data)
         rid = response.request_id if response.request_id is not None else request_id
         return PaymentResult(status=status, code=response.code, text=text,
