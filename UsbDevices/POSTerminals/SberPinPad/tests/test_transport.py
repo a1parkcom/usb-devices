@@ -78,6 +78,43 @@ class TestTrace(unittest.TestCase):
         self.assertIsNone(port.trace)
 
 
+class TestBlocks(unittest.TestCase):
+    def make(self, trace=None):
+        with mock.patch.object(transport_module.serial, 'Serial', FakeSerial):
+            return MsbTransport('/dev/fake', trace=trace)
+
+    def test_split_blocks(self):
+        from UsbDevices.POSTerminals.SberPinPad.frame import split_blocks
+        self.assertEqual(split_blocks(b''), [(0, b'')])
+        self.assertEqual(split_blocks(b'a' * 180), [(0, b'a' * 180)])
+        self.assertEqual(
+            split_blocks(b'a' * 200),
+            [(0x80, b'a' * 180), (1, b'a' * 20)],
+        )
+
+    def test_send_multiblock_waits_ack_per_block(self):
+        seen = []
+        port = self.make(lambda direction, raw: seen.append((direction, raw)))
+        port._serial.to_read.extend(bytes([0x06, ACK]))
+        port.send(Message(0, b'x' * 200))
+        self.assertEqual([direction for direction, _ in seen], ['tx', 'tx'])
+        first = seen[0][1]
+        second = seen[1][1]
+        self.assertEqual(first[:2], b'\x02#')
+        # Block types are inside the base64 payload: 0x80 then final 1.
+        from UsbDevices.POSTerminals.SberPinPad.frame import decode
+        self.assertEqual(decode(first).type, 0x80)
+        self.assertEqual(decode(second).type, 1)
+        self.assertEqual(decode(second).data, b'x' * 20)
+
+    def test_receive_reassembles_blocks_and_acks_each(self):
+        port = self.make(None)
+        port._serial.to_read.extend(
+            encode(Message(0x80, b'a' * 10)) + encode(Message(1, b'b' * 5)))
+        self.assertEqual(port.receive(timeout=1), Message(0, b'a' * 10 + b'b' * 5))
+        self.assertEqual(bytes(port._serial.written), bytes([0x06, ACK]))
+
+
 class TestFindPinpadPorts(unittest.TestCase):
     def make_sysfs(self, root: Path, entries) -> Path:
         """Fake /sys/class/tty tree: entries = [(tty_name, vid, pid)]."""

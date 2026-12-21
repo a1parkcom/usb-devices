@@ -1,0 +1,197 @@
+import unittest
+
+from UsbDevices.POSTerminals.SberPinPad.commands import response_message
+from UsbDevices.POSTerminals.SberPinPad.frame import Message
+from UsbDevices.POSTerminals.SberPinPad.mastercall import MasterCallHandler
+from UsbDevices.POSTerminals.SberPinPad.response import parse_response
+
+# Live frame right after the payment command (PAX IM20, 2fb8:110c):
+# MasterCall Open Lan to 194.54.14.89:700, timeout 20000 ms, msgId 4.
+OPEN_DATA = bytes.fromhex(
+    'a0 11 00 04 00 00 00 01 19 00 0c 00 09 00 c2 36 0e 59 bc 02 20 4e 00 00'
+)
+
+
+def mastercall(instruction, device, payload=b'', msg_id=4, echo=0):
+    content = (bytes([instruction, device, echo])
+               + len(payload).to_bytes(2, 'little') + payload)
+    data = (b'\xa0' + len(content).to_bytes(2, 'little')
+            + msg_id.to_bytes(4, 'little') + content)
+    return parse_response(Message(0, data))
+
+
+def open_payload(ip=(194, 54, 14, 89), port=700, timeout_ms=20000):
+    return (b'\x09\x00' + bytes(ip) + port.to_bytes(2, 'little')
+            + timeout_ms.to_bytes(4, 'little'))
+
+
+class FakeSocket:
+    def __init__(self, received=b''):
+        self.sent = bytearray()
+        self.to_recv = bytearray(received)
+        self.timeout = None
+        self.closed = False
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def send(self, data):
+        self.sent.extend(data)
+        return len(data)
+
+    def recv(self, size):
+        chunk = bytes(self.to_recv[:size])
+        del self.to_recv[:size]
+        return chunk
+
+    def close(self):
+        self.closed = True
+
+
+class TestResponseMessage(unittest.TestCase):
+    def test_echoes_msg_id_with_high_bit(self):
+        message = response_message(4, b'\x01\x02')
+        self.assertEqual(message.data.hex(' '),
+                         '00 02 00 04 00 00 80 01 02')
+
+    def test_error_type_and_empty_body(self):
+        message = response_message(4, b'', type_byte=0x63)
+        self.assertEqual(message.data.hex(' '), '63 00 00 04 00 00 80')
+
+
+class TestLanOpen(unittest.TestCase):
+    def make_handler(self, received=b''):
+        created = []
+
+        def factory(address, timeout=None):
+            sock = FakeSocket(received)
+            created.append((address, timeout, sock))
+            return sock
+
+        return MasterCallHandler(socket_factory=factory), created
+
+    def test_live_open_frame_parsed(self):
+        response = parse_response(Message(0, OPEN_DATA))
+        self.assertEqual(response.msg_id, 4)
+        self.assertEqual(response.fields['instruction'], 1)
+        self.assertEqual(response.fields['device'], 0x19)
+        self.assertEqual(response.fields['payload'],
+                         bytes.fromhex('09 00 c2 36 0e 59 bc 02 20 4e 00 00'))
+
+    def test_open_sb_pilot_variant(self):
+        handler, created = self.make_handler()
+        reply = handler.handle(parse_response(Message(0, OPEN_DATA)))
+        self.assertEqual(reply.data.hex(' '),
+                         '00 07 00 04 00 00 80 01 19 00 02 00 02 04')
+        self.assertEqual(created[0][0], ('194.54.14.89', 700))
+        self.assertEqual(created[0][1], 20.0)
+
+    def test_open_java_variant(self):
+        handler, created = self.make_handler()
+        handler.open_variant = 'java'
+        # Rebuild with the variant to also exercise the constructor check.
+        handler = MasterCallHandler(socket_factory=handler._factory,
+                                      open_variant='java')
+        reply = handler.handle(parse_response(Message(0, OPEN_DATA)))
+        self.assertEqual(reply.data.hex(' '),
+                         '00 05 00 04 00 00 80 01 19 00 00 00')
+
+    def test_open_failure_is_type_63(self):
+        def failing(address, timeout=None):
+            raise OSError('no route to host')
+
+        handler = MasterCallHandler(socket_factory=failing)
+        reply = handler.handle(parse_response(Message(0, OPEN_DATA)))
+        self.assertEqual(reply.data.hex(' '), '63 00 00 04 00 00 80')
+
+    def test_invalid_variant_rejected(self):
+        with self.assertRaises(ValueError):
+            MasterCallHandler(open_variant='bogus')
+
+
+class TestLanSequence(unittest.TestCase):
+    def test_open_write_read_close(self):
+        created = []
+
+        def factory(address, timeout=None):
+            sock = FakeSocket(b'RESP')
+            created.append(sock)
+            return sock
+
+        handler = MasterCallHandler(socket_factory=factory)
+        reply = handler.handle(mastercall(1, 0x19, open_payload(), msg_id=4))
+        self.assertEqual(reply.data[7:], bytes.fromhex('01 19 00 02 00 02 04'))
+
+        reply = handler.handle(mastercall(3, 0x19, b'ABC', msg_id=5))
+        self.assertEqual(reply.data.hex(' '),
+                         '00 07 00 05 00 00 80 03 19 00 02 00 03 00')
+        self.assertEqual(bytes(created[0].sent), b'ABC')
+
+        payload = (4).to_bytes(2, 'little') + (20000).to_bytes(4, 'little')
+        reply = handler.handle(mastercall(2, 0x19, payload, msg_id=6))
+        self.assertEqual(reply.data.hex(' '),
+                         '00 09 00 06 00 00 80 02 19 00 04 00 52 45 53 50')
+
+        reply = handler.handle(mastercall(4, 0x19, b'', msg_id=7))
+        self.assertEqual(reply.data.hex(' '),
+                         '00 05 00 07 00 00 80 04 19 00 00 00')
+        self.assertTrue(created[0].closed)
+
+    def test_echo_byte_is_preserved(self):
+        def factory(address, timeout=None):
+            return FakeSocket()
+
+        handler = MasterCallHandler(socket_factory=factory)
+        reply = handler.handle(
+            mastercall(4, 0x19, b'', msg_id=1, echo=0xAB))
+        self.assertEqual(reply.data[7], 4)
+        self.assertEqual(reply.data[9], 0xAB)
+
+    def test_read_write_without_channel(self):
+        handler = MasterCallHandler(socket_factory=lambda *a, **k: FakeSocket())
+        for instruction, payload in ((2, b'\x04\x00\x20\x4e\x00\x00'), (3, b'x')):
+            reply = handler.handle(mastercall(instruction, 0x19, payload))
+            self.assertEqual(reply.data.hex(' '), '0d 00 00 04 00 00 80')
+
+    def test_close_releases_socket_and_handler_close_is_idempotent(self):
+        created = []
+
+        def factory(address, timeout=None):
+            sock = FakeSocket()
+            created.append(sock)
+            return sock
+
+        handler = MasterCallHandler(socket_factory=factory)
+        handler.handle(mastercall(1, 0x19, open_payload()))
+        handler.close()
+        handler.close()
+        self.assertTrue(created[0].closed)
+
+
+class TestOtherDevices(unittest.TestCase):
+    def setUp(self):
+        self.handler = MasterCallHandler(
+            socket_factory=lambda *a, **k: FakeSocket())
+
+    def test_wait_timer_is_not_answered(self):
+        self.assertIsNone(self.handler.handle(mastercall(1, 0x2D, b'\x00' * 4)))
+
+    def test_printer_gets_generic_answer(self):
+        reply = self.handler.handle(mastercall(1, 0x03, b'\x01', msg_id=9))
+        self.assertEqual(reply.data.hex(' '),
+                         '00 05 00 09 00 00 80 01 03 00 00 00')
+
+    def test_run_screen_answers_continue(self):
+        content = b'\x01\x02'
+        data = (b'\xc0' + len(content).to_bytes(2, 'little')
+                + (10).to_bytes(4, 'little') + content)
+        reply = self.handler.handle(parse_response(Message(0, data)))
+        self.assertEqual(reply.data.hex(' '),
+                         '00 04 00 0a 00 00 80 09 20 00 00')
+
+    def test_non_notification_is_ignored(self):
+        self.assertIsNone(self.handler.handle_message(Message(0, b'\x00' * 8)))
+
+
+if __name__ == '__main__':
+    unittest.main()

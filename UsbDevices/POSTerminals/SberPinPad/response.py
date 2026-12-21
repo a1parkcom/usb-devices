@@ -6,9 +6,13 @@ Reconstructed from the Sberbank ``upnixmn.out`` binary:
   (``length`` is the size of ``content``);
 * ``RecvPinpadMMCommand`` decides whether the answer is a short status or a
   full message;
-* asynchronous screen notifications (first payload byte ``0xA0``/``0xC0``) are
-  intercepted by the ``tspRunPilotCommandMsb`` loop before that and are not
-  operation results: the loop handles the screen message and keeps waiting;
+* asynchronous requests (first payload byte ``0xA0`` ``MasterCall`` /
+  ``0xC0`` ``RunScreen``) are intercepted by the ``tspRunPilotCommandMsb``
+  loop before that and are not operation results: the host must answer them
+  with a protocol ``Response`` frame (see ``commands.response_message``)
+  and keep waiting.  ``0xA0`` asks the host to drive a device on behalf of
+  the pinpad -- in practice opening a TCP connection to the bank host and
+  relaying bytes (``MsbPilotEnv::MasterCallComms``);
 * ``PilotMsbReader::Read`` parses full messages: a fixed format when the
   content does not start with ``FF FE``, BER-TLV otherwise;
 * ``PilotTtkReader::Read`` parses the TLV variant and
@@ -31,13 +35,17 @@ ERR_WRONG_REPLY = 0x1008  # 4104
 #: Minimum length of a fixed format answer (``PilotMsbReader::Read``).
 FIXED_MIN_LENGTH = 0x54
 
-#: Asynchronous screen notification from the pinpad (``cmp al,0xa0`` in
-#: ``tspRunPilotCommandMsb``): the host shows/relays the prompt and keeps
-#: waiting for the operation result -- it is not a result code.
+#: ``MasterCall`` request from the pinpad (``cmp al,0xa0`` in
+#: ``tspRunPilotCommandMsb``): the host must drive the requested device
+#: (usually a TCP connection to the bank host) and answer with a
+#: ``Response`` frame; it is not an operation result code.
 NOTIFICATION_SCREEN = 0xA0
-#: Asynchronous screen *form* from the pinpad (``cmp al,0xc0``): handled like
-#: ``0xA0`` by the controller loop; the operation continues afterwards.
+MASTER_CALL = NOTIFICATION_SCREEN
+#: ``RunScreen`` request from the pinpad (``cmp al,0xc0``): the host shows
+#: the screen form and answers ``Continue``; the operation continues
+#: afterwards.
 NOTIFICATION_SCREEN_FORM = 0xC0
+RUN_SCREEN = NOTIFICATION_SCREEN_FORM
 NOTIFICATION_TYPES = frozenset({NOTIFICATION_SCREEN, NOTIFICATION_SCREEN_FORM})
 
 
@@ -47,8 +55,10 @@ class MsbResponse:
 
     ``complete`` is false when the answer carried no result code at all
     (a TLV message without tags ``0x9B``/``0xA5``) or is an asynchronous
-    screen notification (``kind == 'notification'``, first byte ``0xA0`` /
-    ``0xC0``): such an answer is intermediate, not the end of the operation.
+    ``MasterCall``/``RunScreen`` request (``kind == 'notification'``, first
+    byte ``0xA0``/``0xC0``): such an answer is intermediate, not the end of
+    the operation, and the host must reply to it (see
+    :mod:`.mastercall`).
     """
 
     code: int
@@ -60,6 +70,10 @@ class MsbResponse:
     #: read by ``PilotTtkReader::Read`` into ``PilotResult``); ``None``
     #: when the answer carries none (short/fixed formats).
     request_id: int | None = None
+    #: Message id from the frame header (bytes 3..6 LE).  For
+    #: ``MasterCall``/``RunScreen`` requests the host echoes it with the
+    #: high bit set in its ``Response`` (``commands.response_message``).
+    msg_id: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -91,12 +105,17 @@ def parse_response(message: Message) -> MsbResponse:
             f'truncated answer: {len(content)} of {length} content bytes'
         )
 
-    # Asynchronous screen notifications are handled by the caller loop in
-    # upnixmn.out and never reach RecvPinpadMMCommand; the operation result
-    # still has to come.  (Observed live: 0xA0 frame right after payment.)
+    # Asynchronous MasterCall/RunScreen requests are handled by the caller
+    # loop in upnixmn.out and never reach RecvPinpadMMCommand; the host
+    # answers them and the operation result still has to come.  (Observed
+    # live: 0xA0 frame right after payment asking to open a TCP connection
+    # to the bank host.)
     if type_byte in NOTIFICATION_TYPES:
-        return MsbResponse(type_byte, 'notification', complete=False,
-                           fields={'content': content})
+        msg_id = int.from_bytes(data[3:7], 'little')
+        return MsbResponse(
+            type_byte, 'notification', complete=False, msg_id=msg_id,
+            fields=_notification_fields(content, msg_id),
+        )
 
     # Short answers: the first payload byte is the status.
     if length == 2 and type_byte == 0x0E:
@@ -115,6 +134,29 @@ def parse_response(message: Message) -> MsbResponse:
     if content[:2] == b'\xff\xfe':
         return _parse_tagged(content[2:])
     return _parse_fixed(content)
+
+
+def _notification_fields(content: bytes, msg_id: int) -> dict[str, object]:
+    """Fields of a ``MasterCall`` request content.
+
+    Layout (``MsbPilotEnv::MasterCallComms`` reads the same offsets, shifted
+    by its 13-byte internal header): ``[instruction][device][echo]
+    [sub-length:2 LE][payload:sub-length]``.
+    """
+    fields: dict[str, object] = {'content': content, 'msg_id': msg_id}
+    if len(content) >= 1:
+        fields['instruction'] = content[0]
+    if len(content) >= 2:
+        fields['device'] = content[1]
+    if len(content) >= 3:
+        fields['echo'] = content[2]
+    if len(content) >= 5:
+        sublen = int.from_bytes(content[3:5], 'little')
+        fields['sublen'] = sublen
+        fields['payload'] = content[5:5 + sublen] if sublen else content[5:]
+    else:
+        fields['payload'] = b''
+    return fields
 
 
 def _parse_fixed(content: bytes) -> MsbResponse:

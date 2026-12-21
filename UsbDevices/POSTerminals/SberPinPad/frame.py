@@ -12,6 +12,13 @@ The base64 payload decodes to::
 xor) calculated over ``type + length + data``.  Every request is acknowledged
 by the pinpad with a single ``0x04`` byte and every response is acknowledged
 by the host with the same byte.
+
+Logical messages longer than one frame are split into blocks
+(``tspSendNewMessage``/``tspRecvNewMessage`` in ``upnixmn.out`` and the
+UPOS Java sample): block ``i`` carries type ``i | 0x80`` except the final
+block, which carries type ``i``.  Each block is acknowledged separately --
+``0x04`` (EOT) for the final block, ``0x07`` (BEL) for odd non-final blocks
+and ``0x06`` (ACK) for even non-final blocks.
 """
 from __future__ import annotations
 
@@ -22,9 +29,22 @@ from dataclasses import dataclass
 STX = 0x02
 MARK = 0x23
 ETX = 0x03
+#: Acknowledgement of the final block (EOT).
 ACK = 0x04
+#: Acknowledgement of an even non-final block.
+ACK_BLOCK = 0x06
+#: Acknowledgement of an odd non-final block (BEL).
+BEL = 0x07
+
+#: All block acknowledgement bytes.
+BLOCK_ACKS = frozenset({ACK, ACK_BLOCK, BEL})
 
 MAX_DATA_LENGTH = 0xFF
+
+#: Payload size of one frame block when a logical message is split into
+#: blocks (``maxFrameLen`` of the UPOS Java sample; ``sb_pilot`` allows up
+#: to 255, so 180 stays safely below every limit).
+MAX_BLOCK_SIZE = 180
 
 
 class FrameError(Exception):
@@ -100,6 +120,37 @@ def decode(raw: bytes) -> Message:
             f'CRC mismatch: expected 0x{expected:04x}, got 0x{actual:04x}'
         )
     return Message(body[0], body[2:2 + length])
+
+
+def is_final_block(type_byte: int) -> bool:
+    """True when a frame type byte ends a multi-block logical message."""
+    return not type_byte & 0x80
+
+
+def block_ack(type_byte: int) -> int:
+    """Acknowledgement byte expected for a frame block (UPOS sample)."""
+    if is_final_block(type_byte):
+        return ACK
+    return BEL if type_byte & 1 else ACK_BLOCK
+
+
+def split_blocks(data: bytes,
+                 block_size: int = MAX_BLOCK_SIZE) -> list[tuple[int, bytes]]:
+    """Split a logical message payload into ``(frame type, chunk)`` blocks.
+
+    Non-final blocks carry type ``index | 0x80``, the final block type
+    ``index`` (a single block therefore has type ``0``, as before).
+    """
+    if block_size <= 0:
+        raise ValueError('block_size must be positive')
+    if not data:
+        return [(0, b'')]
+    chunks = [data[i:i + block_size] for i in range(0, len(data), block_size)]
+    blocks = []
+    for index, chunk in enumerate(chunks):
+        final = index == len(chunks) - 1
+        blocks.append((index if final else index | 0x80, chunk))
+    return blocks
 
 
 class FrameReader:

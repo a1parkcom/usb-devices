@@ -18,6 +18,7 @@ from .commands import (
     wait_card,
 )
 from .frame import Message
+from .mastercall import MasterCallHandler
 from .response import MsbResponse, parse_response
 from .status import PaymentStatus, classify_code
 from .transport import (
@@ -65,16 +66,31 @@ class SberPinPad:
     ``SberPinPad(port='/dev/ttyACM1')``
     skips discovery.  Amounts are in kopecks.  ``trace`` is an optional
     ``(direction, raw_frame)`` callback for every frame on the wire.
+
+    While an operation runs, pinpad ``MasterCall`` requests (0xA0) are
+    answered automatically: LAN requests open a TCP connection from this
+    host to the address the pinpad asks for and relay raw bytes through it
+    (the pinpad has no network of its own over USB), ``RunScreen`` (0xC0)
+    is answered with ``Continue``.  Pass ``mastercall_handler`` to customise
+    (e.g. a fake socket factory in tests) or ``lan_proxy=False`` to disable
+    answering entirely (the operation then stalls on the first MasterCall,
+    as it did before this support existed).
     """
 
     def __init__(self, port: str | None = None, baudrate: int = 115200,
-                 timeout: float = 10.0, trace: TraceFunc | None = None):
+                 timeout: float = 10.0, trace: TraceFunc | None = None,
+                 mastercall_handler: MasterCallHandler | None = None,
+                 lan_proxy: bool = True):
         self.timeout = timeout
         self._transport: MsbTransport | None = None
         self._info: PinpadInfo | None = None
         self._cancel = threading.Event()
         self._lock = threading.Lock()
         self._active = False
+        if mastercall_handler is not None:
+            self._mastercall: MasterCallHandler | None = mastercall_handler
+        else:
+            self._mastercall = MasterCallHandler() if lan_proxy else None
 
         if port is not None:
             self._transport = MsbTransport(port, baudrate, timeout, trace)
@@ -174,6 +190,12 @@ class SberPinPad:
                     response = parse_response(raw)
                 except ValueError:
                     continue
+                if response.kind == 'notification':
+                    # MasterCall/RunScreen request: the pinpad waits for a
+                    # protocol Response before it will continue the
+                    # operation (tspRunPilotCommandMsb loop in sb_pilot).
+                    self._answer_notification(transport, response)
+                    continue
                 if not response.complete:
                     # Intermediate TLV message without a result code.
                     continue
@@ -189,12 +211,38 @@ class SberPinPad:
                                      text=text, messages=messages,
                                      response=response, request_id=rid)
             status = PaymentStatus.CANCELLED if aborted else PaymentStatus.TIMEOUT
-            text = screen_text(messages[-1].data) if messages else ''
+            text = ''
+            if messages:
+                try:
+                    last = parse_response(messages[-1])
+                except ValueError:
+                    last = None
+                if last is not None and last.kind != 'notification':
+                    text = screen_text(messages[-1].data)
             return PaymentResult(status=status, messages=messages, text=text,
                                  request_id=request_id)
         finally:
             with self._lock:
                 self._active = False
+
+    def _answer_notification(self, transport, response: MsbResponse) -> None:
+        handler = getattr(self, '_mastercall', None)
+        if handler is None:
+            if not hasattr(self, '_mastercall'):
+                # Instance built without __init__ (tests): default handler.
+                handler = self._mastercall = MasterCallHandler()
+            else:
+                return
+        try:
+            reply = handler.handle(response)
+        except Exception:
+            return
+        if reply is None:
+            return
+        try:
+            transport.send(reply)
+        except (PinpadError, OSError):
+            pass
 
     def cancel(self) -> None:
         """Request cancellation of a running operation.
@@ -213,6 +261,9 @@ class SberPinPad:
         return self._transport
 
     def close(self) -> None:
+        handler = getattr(self, '_mastercall', None)
+        if handler is not None:
+            handler.close()
         if self._transport is not None:
             self._transport.close()
             self._transport = None

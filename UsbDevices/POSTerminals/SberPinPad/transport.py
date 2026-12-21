@@ -8,7 +8,15 @@ from pathlib import Path
 
 import serial
 
-from .frame import ACK, FrameReader, Message, encode
+from .frame import (
+    BLOCK_ACKS,
+    FrameReader,
+    Message,
+    block_ack,
+    encode,
+    is_final_block,
+    split_blocks,
+)
 
 USB_VID = 0x1234
 USB_PID = 0x0101
@@ -101,34 +109,44 @@ class MsbTransport:
 
     def send(self, message: Message, wait_ack: bool = True,
              timeout: float | None = None) -> None:
-        raw = encode(message)
-        self._trace('tx', raw)
+        """Send a logical message, splitting it into frame blocks if needed."""
+        effective_timeout = self.timeout if timeout is None else timeout
         with self._write_lock:
-            self._serial.write(raw)
-            self._serial.flush()
-        if wait_ack:
-            self._wait_ack(self.timeout if timeout is None else timeout)
+            for type_byte, chunk in split_blocks(message.data):
+                raw = encode(Message(type_byte, chunk))
+                self._trace('tx', raw)
+                self._serial.write(raw)
+                self._serial.flush()
+                if wait_ack:
+                    self._wait_ack(effective_timeout)
 
     def _wait_ack(self, timeout: float) -> None:
+        # The pinpad acknowledges every block with EOT (0x04), ACK (0x06)
+        # or BEL (0x07) depending on block position; sb_pilot's exact
+        # byte varies, so any of the three is accepted (see frame.py).
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             chunk = self._serial.read(1)
             if not chunk:
                 continue
-            if chunk[0] == ACK:
+            if chunk[0] in BLOCK_ACKS:
                 return
             self._reader.feed(chunk)
         raise PinpadTimeoutError('pinpad did not acknowledge the request')
 
     def receive(self, timeout: float | None = None) -> Message:
+        """Receive a logical message, reassembling frame blocks if needed."""
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+        blocks: list[bytes] = []
         while time.monotonic() < deadline:
-            for raw, message in self._reader.feed_frames(self._serial.read(256)):
+            for raw, frame in self._reader.feed_frames(self._serial.read(256)):
                 with self._write_lock:
-                    self._serial.write(bytes([ACK]))
+                    self._serial.write(bytes([block_ack(frame.type)]))
                     self._serial.flush()
                 self._trace('rx', raw)
-                return message
+                if is_final_block(frame.type):
+                    return Message(0, b''.join(blocks) + frame.data)
+                blocks.append(frame.data)
         raise PinpadTimeoutError('pinpad did not send a response')
 
     def close(self) -> None:

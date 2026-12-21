@@ -21,6 +21,12 @@ CMD_CONNECT = 0x50
 CMD_OPERATION = 0x6D
 CMD_ABORT = 0x5B
 
+#: Protocol answer to a pinpad ``MasterCall`` (0xA0) / ``RunScreen`` (0xC0)
+#: request (UPOS ``Response``); the message id is echoed with the high bit set.
+CMD_RESPONSE = 0x00
+CMD_MASTER_CALL = 0xA0
+CMD_RUN_SCREEN = 0xC0
+
 TAG_AMOUNT = 0x5F34
 TAG_OPERATION = 0x5F07
 TAG_FLAGS = 0x5F3B
@@ -176,6 +182,29 @@ def wait_card(amount: int = 0, timer: bytes | None = None,
 def abort(timeout_ms: int = 2000) -> Message:
     """Abort the current operation (sent while ``POLLING.OFF`` exists)."""
     return _command(CMD_ABORT, timeout_ms.to_bytes(4, 'little'), b'\x00\x00\x00')
+
+
+def response_message(message_id: int, body: bytes = b'',
+                     type_byte: int = CMD_RESPONSE) -> Message:
+    """Build a protocol ``Response`` to a ``MasterCall``/``RunScreen`` frame.
+
+    The payload is ``[type][length:2 LE][message_id|0x80000000:4 LE][body]``
+    -- exactly what ``tspReturnResultToControllerEx`` sends in ``sb_pilot``
+    (it overwrites the answer's first dword with the request's message id
+    ORed with ``0x80000000``) and what the UPOS Java sample builds in
+    ``createResultMessage``/``createResultMessageRunScreen``.
+    """
+    if not 0 <= type_byte <= 0xFF:
+        raise ValueError(f'type_byte out of range: {type_byte}')
+    echoed = (message_id & 0xFFFFFFFF) | 0x80000000
+    payload = bytes(body)
+    data = (bytes([type_byte]) + len(payload).to_bytes(2, 'little')
+            + echoed.to_bytes(4, 'little') + payload)
+    return Message(TYPE_COMMAND, data)
+
+
+#: Alias with the name used by the protocol layers for these answers.
+mastercall_response = response_message
 
 
 @dataclass(frozen=True)

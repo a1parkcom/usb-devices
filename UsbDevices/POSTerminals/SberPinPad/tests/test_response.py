@@ -265,6 +265,11 @@ class FakeTransport:
 
 
 def make_pinpad(responses) -> SberPinPad:
+    from UsbDevices.POSTerminals.SberPinPad.mastercall import MasterCallHandler
+
+    def no_network(address, timeout=None):
+        raise OSError('no network in tests')
+
     pinpad = SberPinPad.__new__(SberPinPad)
     pinpad.timeout = 1.0
     pinpad._transport = FakeTransport(responses)
@@ -272,6 +277,7 @@ def make_pinpad(responses) -> SberPinPad:
     pinpad._cancel = threading.Event()
     pinpad._lock = threading.Lock()
     pinpad._active = False
+    pinpad._mastercall = MasterCallHandler(socket_factory=no_network)
     return pinpad
 
 
@@ -309,6 +315,30 @@ class TestPay(unittest.TestCase):
         self.assertIs(result.status, PaymentStatus.APPROVED)
         self.assertEqual(result.code, 0)
         self.assertEqual(len(result.messages), 2)
+
+    def test_mastercall_open_is_answered_before_result(self):
+        from UsbDevices.POSTerminals.SberPinPad.mastercall import MasterCallHandler
+        from UsbDevices.POSTerminals.SberPinPad.tests.test_mastercall import FakeSocket
+
+        created = []
+
+        def factory(address, timeout=None):
+            sock = FakeSocket(b'OK')
+            created.append((address, sock))
+            return sock
+
+        notification = Message(0, SCREEN_NOTIFICATION_DATA)
+        pinpad = make_pinpad([connect_answer, notification,
+                              answer(fixed_content(0))])
+        pinpad._mastercall = MasterCallHandler(socket_factory=factory)
+        result = pinpad.pay(100)
+        self.assertIs(result.status, PaymentStatus.APPROVED)
+        self.assertEqual(created[0][0], ('194.54.14.89', 700))
+        replies = [m for m in pinpad._transport.sent
+                   if m.data[:1] == b'\x00' and m.data[7:8] == b'\x01']
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0].data.hex(' '),
+                         '00 07 00 01 00 00 80 01 19 00 02 00 02 04')
 
     def test_screen_notification_then_cancelled(self):
         notification = Message(0, SCREEN_NOTIFICATION_DATA)

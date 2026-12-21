@@ -20,6 +20,10 @@ def main(argv: list[str] | None = None) -> int:
                         help='operation timeout in seconds (default: 120)')
     parser.add_argument('--trace', action='store_true',
                         help='print every sent/received frame as hex to stderr')
+    parser.add_argument('--no-lan-proxy', action='store_true',
+                        help='do not answer pinpad MasterCall LAN requests '
+                             '(no TCP connection to the bank host); the '
+                             'operation will stall on the first MasterCall')
     subparsers = parser.add_subparsers(dest='command', required=True)
     subparsers.add_parser('check', help='handshake and print pinpad info')
     pay_parser = subparsers.add_parser('pay', help='payment')
@@ -42,7 +46,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f'invalid --request-id: {exc}')
 
     pinpad = SberPinPad(port=args.port,
-                        trace=_trace_printer if args.trace else None)
+                        trace=_trace_printer if args.trace else None,
+                        lan_proxy=not args.no_lan_proxy)
     try:
         if args.command == 'check':
             print(pinpad.check().text)

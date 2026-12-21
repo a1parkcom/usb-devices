@@ -16,6 +16,8 @@ from .frame import (
     decode,
     encode,
 )
+from .commands import response_message
+from .mastercall import MasterCallHandler
 from .pinpad import PaymentResult, SberPinPad
 from .response import MsbResponse, parse_response, parse_tlv
 from .status import (
@@ -51,6 +53,8 @@ __all__ = [
     'crc16',
     'decode',
     'encode',
+    'MasterCallHandler',
+    'response_message',
     'PaymentResult',
     'PaymentStatus',
     'PinpadError',
