@@ -14,6 +14,7 @@ from UsbDevices.POSTerminals.SberPinPad.frame import (
 from UsbDevices.POSTerminals.SberPinPad.mastercall import DEVICE_LAN, INSTR_OPEN
 from UsbDevices.POSTerminals.SberPinPad.pinpad import SberPinPad
 from UsbDevices.POSTerminals.SberPinPad.response import (
+    ERR_WRONG_REPLY,
     MASTER_CALL,
     TAG_APP_LABEL,
     TAG_RESPONSE_CODE,
@@ -131,7 +132,50 @@ class TestResponseParsing(unittest.TestCase):
                 self.assertEqual(parse_response_code(value), expected)
 
 
+class TestStatusTexts(unittest.TestCase):
+    def test_special_codes_have_texts(self):
+        from UsbDevices.POSTerminals.SberPinPad.status import describe_code
+        for code in (1, 8, 22, 23, 4100, ERR_WRONG_REPLY, 4172, -1):
+            with self.subTest(code=code):
+                self.assertTrue(describe_code(code))
+
+
 class TestPay(unittest.TestCase):
+    def test_is_busy_during_payment(self):
+        pinpad = make_pinpad([])
+        self.assertFalse(pinpad.is_busy)
+
+        observe = []
+        pinpad._transport = type('Observing', (FakeTransport,), {})([])
+
+        def receive(timeout=None):
+            observe.append(pinpad.is_busy)
+            if len(observe) == 1:  # handshake answer echoes the request timer
+                return connect_answer(pinpad._transport.sent[-1])
+            return answer(fixed_content(0))
+
+        pinpad._transport.receive = receive
+        result = pinpad.pay(100)
+        self.assertIs(result.status, PaymentStatus.APPROVED)
+        self.assertEqual(observe, [False, True])
+        self.assertFalse(pinpad.is_busy)
+
+    def test_is_busy_during_wait_card(self):
+        pinpad = make_pinpad([])
+        observe = []
+        pinpad._transport = type('Observing', (FakeTransport,), {})([])
+
+        def receive(timeout=None):
+            observe.append(pinpad.is_busy)
+            if len(observe) == 1:
+                return connect_answer(pinpad._transport.sent[-1])
+            return answer(fixed_content(0))
+
+        pinpad._transport.receive = receive
+        pinpad.wait_card(100)
+        self.assertEqual(observe, [False, True])
+        self.assertFalse(pinpad.is_busy)
+
     def test_approved(self):
         pinpad = make_pinpad([connect_answer, answer(fixed_content(0))])
         result = pinpad.pay(100)

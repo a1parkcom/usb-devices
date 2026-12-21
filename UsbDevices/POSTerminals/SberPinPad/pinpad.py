@@ -114,6 +114,12 @@ class SberPinPad:
             )
 
     @property
+    def is_busy(self) -> bool:
+        """True while a payment is in progress, from command to result."""
+        with self._lock:
+            return self._active
+
+    @property
     def port(self) -> str:
         return self._transport.port
 
@@ -162,9 +168,12 @@ class SberPinPad:
         transport = self._require_transport()
         with self._lock:
             self._cancel.clear()
-            self._active = True
         try:
             self._handshake(transport)
+            # Busy from the operation command until its result (or the
+            # abort/timeout grace) is processed.
+            with self._lock:
+                self._active = True
             transport.send(message)
             messages: list[Message] = []
             deadline = time.monotonic() + timeout
