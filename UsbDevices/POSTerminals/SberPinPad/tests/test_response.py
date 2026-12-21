@@ -175,6 +175,19 @@ class TestTaggedFormat(unittest.TestCase):
         self.assertEqual(response.tlvs[0x5F0A], b'\x01\x02\x03\x04')
         self.assertEqual(response.kind, 'tagged')
 
+    def test_request_id_is_parsed_little_endian(self):
+        response = parse_response(answer(
+            b'\xff\xfe' + tlv(0x9B, b'00')
+            + tlv(0x5F0A, bytes.fromhex('c4 ed 17 67'))
+        ))
+        self.assertEqual(response.request_id, 1729621444)
+        self.assertEqual(response.request_id_hex, '6717EDC4')
+
+    def test_request_id_absent_in_fixed_answer(self):
+        response = parse_response(answer(fixed_content(0)))
+        self.assertIsNone(response.request_id)
+        self.assertIsNone(response.request_id_hex)
+
 
 class TestParseTlv(unittest.TestCase):
     def test_multi_byte_tag_and_long_length(self):
@@ -309,6 +322,48 @@ class TestPay(unittest.TestCase):
         pinpad = make_pinpad([connect_answer])
         result = pinpad.pay(100, timeout=0.1)
         self.assertIs(result.status, PaymentStatus.TIMEOUT)
+
+    def test_explicit_request_id_is_sent_and_returned(self):
+        pinpad = make_pinpad([connect_answer, answer(fixed_content(0))])
+        result = pinpad.pay(100, request_id='6717EDC4')
+        self.assertEqual(result.request_id, 1729621444)
+        self.assertEqual(result.request_id_hex, '6717EDC4')
+        sent = pinpad._transport.sent[-1]
+        self.assertIn(bytes.fromhex('5f 0a 04 c4 ed 17 67'), sent.data)
+
+    def test_generated_request_ids_differ_between_pays(self):
+        pinpad = make_pinpad([connect_answer, answer(fixed_content(0)),
+                              connect_answer, answer(fixed_content(0))])
+        first = pinpad.pay(100)
+        second = pinpad.pay(100)
+        self.assertIsNotNone(first.request_id)
+        self.assertIsNotNone(second.request_id)
+        self.assertNotEqual(first.request_id, second.request_id)
+        self.assertTrue(1 <= first.request_id <= 0xFFFFFFFE)
+
+    def test_timeout_keeps_request_id(self):
+        pinpad = make_pinpad([connect_answer])
+        result = pinpad.pay(100, timeout=0.1, request_id=0x0000002A)
+        self.assertIs(result.status, PaymentStatus.TIMEOUT)
+        self.assertEqual(result.request_id, 0x2A)
+        self.assertEqual(result.request_id_hex, '0000002A')
+
+    def test_invalid_request_id_rejected_before_handshake(self):
+        pinpad = make_pinpad([connect_answer, answer(fixed_content(0))])
+        with self.assertRaises(ValueError):
+            pinpad.pay(100, request_id=0)
+        with self.assertRaises(ValueError):
+            pinpad.pay(100, request_id=0xFFFFFFFF)
+        self.assertEqual(pinpad._transport.sent, [])
+
+    def test_echoed_request_id_wins_in_tagged_answer(self):
+        content = (b'\xff\xfe' + tlv(0x9B, b'00')
+                   + tlv(0x5F0A, bytes.fromhex('88 77 66 55')))
+        pinpad = make_pinpad([connect_answer, answer(content)])
+        result = pinpad.pay(100, request_id=0x11223344)
+        self.assertIs(result.status, PaymentStatus.APPROVED)
+        self.assertEqual(result.request_id, 0x55667788)
+        self.assertEqual(result.request_id_hex, '55667788')
 
 
 if __name__ == '__main__':

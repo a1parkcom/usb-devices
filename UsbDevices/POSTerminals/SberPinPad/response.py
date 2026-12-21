@@ -56,10 +56,19 @@ class MsbResponse:
     complete: bool = True
     fields: dict[str, object] = field(default_factory=dict)
     tlvs: dict[int, bytes] = field(default_factory=dict)
+    #: RequestID echoed by the pinpad (tag ``0x5F0A`` in a tagged answer,
+    #: read by ``PilotTtkReader::Read`` into ``PilotResult``); ``None``
+    #: when the answer carries none (short/fixed formats).
+    request_id: int | None = None
 
     @property
     def ok(self) -> bool:
         return self.code == 0
+
+    @property
+    def request_id_hex(self) -> str | None:
+        """RequestID as the 8-digit hex string used by ``sb_pilot``."""
+        return None if self.request_id is None else f'{self.request_id:08X}'
 
     @property
     def message(self) -> str:
@@ -182,8 +191,12 @@ def _parse_tagged(tlv_data: bytes) -> MsbResponse:
 
     code = 0
     code_taken = False
+    request_id: int | None = None
     for tag, value in items:
-        if tag == 0xA5 and not code_taken:
+        if tag == 0x5F0A and request_id is None and len(value) >= 4:
+            # RequestID: DWORD little-endian (PilotTtkReader::Read).
+            request_id = int.from_bytes(value[:4], 'little')
+        elif tag == 0xA5 and not code_taken:
             # Application label: StrToInt of the value, takes precedence
             # over a later 0x9B.
             text = value.decode('latin-1').split('\x00', 1)[0].strip()
@@ -194,7 +207,7 @@ def _parse_tagged(tlv_data: bytes) -> MsbResponse:
             code_taken = True
 
     return MsbResponse(code, 'tagged', complete=code_taken,
-                       tlvs=dict(items))
+                       tlvs=dict(items), request_id=request_id)
 
 
 def parse_tlv(data: bytes) -> list[tuple[int, bytes]]:

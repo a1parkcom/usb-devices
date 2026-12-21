@@ -10,7 +10,9 @@ from .commands import (
     abort,
     connect,
     current_timer,
+    generate_request_id,
     parse_info,
+    parse_request_id,
     payment,
     screen_text,
     wait_card,
@@ -36,7 +38,10 @@ class PaymentResult:
     """Outcome of an operation.
 
     ``code`` is the pinpad result code (``-1`` if no answer was parsed),
-    ``text`` a human readable message and ``messages`` the raw answers.
+    ``text`` a human readable message, ``messages`` the raw answers and
+    ``request_id`` the unique identifier sent with the operation (tag
+    ``5F0A``) -- kept even on timeout/cancel so the operation can be
+    looked up on the pinpad by RequestID afterwards.
     """
 
     status: PaymentStatus
@@ -44,6 +49,12 @@ class PaymentResult:
     text: str = ''
     messages: list[Message] = field(default_factory=list)
     response: MsbResponse | None = None
+    request_id: int | None = None
+
+    @property
+    def request_id_hex(self) -> str | None:
+        """RequestID as the 8-digit hex string used by ``sb_pilot``."""
+        return None if self.request_id is None else f'{self.request_id:08X}'
 
 
 class SberPinPad:
@@ -116,15 +127,28 @@ class SberPinPad:
         self._info = info
         return info
 
-    def pay(self, amount: int, timeout: float = 120.0) -> PaymentResult:
-        """Start a payment for ``amount`` kopecks and follow the operation."""
-        return self._run_operation(payment(amount), timeout)
+    def pay(self, amount: int, timeout: float = 120.0,
+            request_id: int | str | bytes | bytearray | None = None) -> PaymentResult:
+        """Start a payment for ``amount`` kopecks and follow the operation.
 
-    def wait_card(self, amount: int = 0, timeout: float = 120.0) -> PaymentResult:
+        ``request_id`` (``sb_pilot`` ``/q=``) uniquely identifies the
+        operation on the pinpad; a fresh one is generated when omitted.
+        The caller should persist ``result.request_id`` to be able to
+        query the operation status after a failure.
+        """
+        rid = generate_request_id() if request_id is None else parse_request_id(request_id)
+        return self._run_operation(payment(amount, request_id=rid), timeout,
+                                   request_id=rid)
+
+    def wait_card(self, amount: int = 0, timeout: float = 120.0,
+                  request_id: int | str | bytes | bytearray | None = None) -> PaymentResult:
         """Wait for a card to be presented (``sb_pilot 53``)."""
-        return self._run_operation(wait_card(amount), timeout)
+        rid = None if request_id is None else parse_request_id(request_id)
+        return self._run_operation(wait_card(amount, request_id=rid), timeout,
+                                   request_id=rid)
 
-    def _run_operation(self, message: Message, timeout: float) -> PaymentResult:
+    def _run_operation(self, message: Message, timeout: float,
+                       request_id: int | None = None) -> PaymentResult:
         transport = self._require_transport()
         with self._lock:
             self._cancel.clear()
@@ -158,12 +182,16 @@ class SberPinPad:
                 # returns a code (0 means success).
                 status = classify_code(response.code)
                 text = response.message or screen_text(raw.data)
+                # The RequestID echoed in a tagged answer is authoritative;
+                # fall back to the one sent with the operation.
+                rid = response.request_id if response.request_id is not None else request_id
                 return PaymentResult(status=status, code=response.code,
                                      text=text, messages=messages,
-                                     response=response)
+                                     response=response, request_id=rid)
             status = PaymentStatus.CANCELLED if aborted else PaymentStatus.TIMEOUT
             text = screen_text(messages[-1].data) if messages else ''
-            return PaymentResult(status=status, messages=messages, text=text)
+            return PaymentResult(status=status, messages=messages, text=text,
+                                 request_id=request_id)
         finally:
             with self._lock:
                 self._active = False

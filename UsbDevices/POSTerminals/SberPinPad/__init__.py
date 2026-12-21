@@ -1,4 +1,12 @@
-from .commands import PinpadInfo
+from .commands import (
+    REQUEST_ID_MAX,
+    REQUEST_ID_MIN,
+    PinpadInfo,
+    format_request_id,
+    generate_request_id,
+    parse_request_id,
+    validate_request_id,
+)
 from .frame import (
     FrameCrcError,
     FrameError,
@@ -28,6 +36,12 @@ from .transport import (
 
 __all__ = [
     'CODE_MESSAGES',
+    'REQUEST_ID_MAX',
+    'REQUEST_ID_MIN',
+    'format_request_id',
+    'generate_request_id',
+    'parse_request_id',
+    'validate_request_id',
     'FrameCrcError',
     'FrameError',
     'FrameFormatError',
