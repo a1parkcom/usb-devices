@@ -73,6 +73,13 @@ RUN_SCREEN_CONTINUE = bytes.fromhex('09 20 00 00')
 
 DEFAULT_TIMEOUT_MS = 20_000
 
+#: Poll timeout used by ``StubLanInterface::InternalRecv`` (100 ms) and by us
+#: for a ``Read`` request whose timeout field is zero: the pinpad then only
+#: asks what is already available (live traces show ``timeout=0, flag=1``
+#: after the first exchanges) instead of asking us to wait.  Substituting
+#: the 20 s default there stalls the operation until the pinpad gives up.
+POLL_TIMEOUT_MS = 100
+
 SocketFactory = Callable[..., socket.socket]
 
 
@@ -105,7 +112,8 @@ class MasterCallHandler:
                  open_variant: str = 'sb_pilot',
                  open_status: int = STATUS_CONNECTED,
                  hs_flag: int = HS_FLAG_NOT_HIGH_SPEED,
-                 default_timeout_ms: int = DEFAULT_TIMEOUT_MS):
+                 default_timeout_ms: int = DEFAULT_TIMEOUT_MS,
+                 poll_timeout_ms: int = POLL_TIMEOUT_MS):
         if open_variant not in ('sb_pilot', 'java'):
             raise ValueError(
                 f"open_variant must be 'sb_pilot' or 'java': {open_variant!r}")
@@ -113,10 +121,13 @@ class MasterCallHandler:
             if not 0 <= value <= 0xFF:
                 raise ValueError(f'{name} must be one byte: {value!r}')
         self._factory = socket_factory or socket.create_connection
+        if poll_timeout_ms < 0:
+            raise ValueError(f'poll_timeout_ms must be >= 0: {poll_timeout_ms!r}')
         self.open_variant = open_variant
         self.open_status = open_status
         self.hs_flag = hs_flag
         self.default_timeout_ms = default_timeout_ms
+        self.poll_timeout_ms = poll_timeout_ms
         self._sockets: dict[int, socket.socket] = {}
         self._lock = threading.Lock()
 
@@ -172,8 +183,10 @@ class MasterCallHandler:
 
     def _lan_open(self, response: MsbResponse, device: int, fields) -> Message:
         payload = bytes(fields['payload'])
-        # Payload: [09 00][ip:4][port:2 LE][timeout_ms:4 LE]
-        # (StubLanInterface constructor reads exactly these offsets).
+        # Payload: [09 xx][ip:4][port:2 LE][timeout_ms:4 LE]
+        # (StubLanInterface constructor reads exactly these offsets.)  The
+        # second byte was 0x00 in the first live Open and 0x40 in later ones;
+        # it does not affect addressing and is ignored here.
         if len(payload) < 8:
             return self._error(response, RESPONSE_ERROR_CONNECTION)
         ip = '.'.join(str(b) for b in payload[2:6])
@@ -202,16 +215,24 @@ class MasterCallHandler:
         sock = self._channel(device)
         if sock is None:
             return self._error(response, RESPONSE_ERROR_NO_DEVICE)
+        # Payload: [max_len:2 LE][timeout_ms:4 LE][flag:1].  Live traces use
+        # timeout=300 initially and timeout=0/flag=1 for later polls; a zero
+        # timeout must stay a short poll (see POLL_TIMEOUT_MS), not the Open
+        # default -- blocking on recv() for 20 s there made the pinpad report
+        # "no connection to the bank".
         payload = bytes(fields['payload'])
         max_len = int.from_bytes(payload[0:2], 'little') if len(payload) >= 2 else 0
-        timeout_ms = (int.from_bytes(payload[2:6], 'little')
-                      if len(payload) >= 6 else 0) or self.default_timeout_ms
+        requested_timeout_ms = (
+            int.from_bytes(payload[2:6], 'little') if len(payload) >= 6 else 0)
+        timeout_ms = requested_timeout_ms or self.poll_timeout_ms
         data = b''
         if max_len:
             try:
                 sock.settimeout(timeout_ms / 1000.0)
                 data = sock.recv(max_len) or b''
             except (AttributeError, OSError):
+                # Socket timeout / would-block: nothing available yet, the
+                # pinpad will poll again with another Read.
                 data = b''
         body = (bytes([INSTR_READ, device, fields['echo'] or 0])
                 + len(data).to_bytes(2, 'little') + data)

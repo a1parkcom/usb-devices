@@ -1,3 +1,4 @@
+import socket
 import unittest
 
 from UsbDevices.POSTerminals.SberPinPad.commands import response_message
@@ -150,6 +151,64 @@ class TestLanSequence(unittest.TestCase):
         self.assertEqual(reply.data.hex(' '),
                          '00 05 00 07 00 00 80 04 19 00 00 00')
         self.assertTrue(created[0].closed)
+
+    def _open_handler(self, received=b''):
+        created = []
+
+        def factory(address, timeout=None):
+            sock = FakeSocket(received)
+            created.append(sock)
+            return sock
+
+        handler = MasterCallHandler(socket_factory=factory)
+        handler.handle(mastercall(1, 0x19, open_payload(), msg_id=4))
+        return handler, created[0]
+
+    @staticmethod
+    def _read_payload(max_len=9945, timeout_ms=0, flag=0):
+        return (max_len.to_bytes(2, 'little')
+                + timeout_ms.to_bytes(4, 'little') + bytes([flag]))
+
+    def test_read_with_zero_timeout_polls_instead_of_waiting(self):
+        # Live trace: a later Read carries timeout=0, flag=1.  It must be
+        # answered after a short poll, not after the 20 s Open timeout.
+        handler, sock = self._open_handler()
+        reply = handler.handle(mastercall(
+            2, 0x19, self._read_payload(timeout_ms=0, flag=1), msg_id=8))
+        self.assertEqual(sock.timeout, 0.1)
+        self.assertEqual(reply.data.hex(' '),
+                         '00 05 00 08 00 00 80 02 19 00 00 00')
+
+    def test_read_with_zero_timeout_returns_available_data(self):
+        handler, sock = self._open_handler(b'OK')
+        reply = handler.handle(mastercall(
+            2, 0x19, self._read_payload(timeout_ms=0, flag=1), msg_id=9))
+        self.assertEqual(sock.timeout, 0.1)
+        self.assertEqual(reply.data.hex(' '),
+                         '00 07 00 09 00 00 80 02 19 00 02 00 4f 4b')
+
+    def test_read_with_explicit_timeout_keeps_it(self):
+        handler, sock = self._open_handler()
+        sock.to_recv = bytearray(b'X')
+        reply = handler.handle(mastercall(
+            2, 0x19, self._read_payload(timeout_ms=300), msg_id=10))
+        self.assertEqual(sock.timeout, 0.3)
+        self.assertEqual(reply.data[7:], bytes.fromhex('02 19 00 01 00 58'))
+
+    def test_read_socket_timeout_returns_empty_body(self):
+        class TimingOutSocket(FakeSocket):
+            def recv(self, size):
+                raise socket.timeout('timed out')
+
+        def factory(address, timeout=None):
+            return TimingOutSocket()
+
+        handler = MasterCallHandler(socket_factory=factory)
+        handler.handle(mastercall(1, 0x19, open_payload(), msg_id=4))
+        reply = handler.handle(mastercall(
+            2, 0x19, self._read_payload(timeout_ms=0, flag=1), msg_id=11))
+        self.assertEqual(reply.data.hex(' '),
+                         '00 05 00 0b 00 00 80 02 19 00 00 00')
 
     def test_echo_byte_is_preserved(self):
         def factory(address, timeout=None):
