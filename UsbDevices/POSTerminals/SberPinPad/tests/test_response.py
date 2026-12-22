@@ -156,9 +156,10 @@ class TestResponseParsing(unittest.TestCase):
 class TestStatusTexts(unittest.TestCase):
     def test_special_codes_have_texts(self):
         from UsbDevices.POSTerminals.SberPinPad.status import describe_code
-        for code in (1, 8, 22, 23, 4100, ERR_WRONG_REPLY, 4172, -1):
+        for code in (1, 8, 22, 23, 4100, ERR_WRONG_REPLY, 4134, 4172, -1):
             with self.subTest(code=code):
                 self.assertTrue(describe_code(code))
+        self.assertEqual(describe_code(4134), 'Требуется сделать сверку')
 
 
 class TestPay(unittest.TestCase):
